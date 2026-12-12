@@ -1,3 +1,4 @@
+import { isDistantPitcherPose, isForegroundPitcherEndpoint, isNearCatcherGlove, isNearPitcherRelease, isOutsideForegroundPlayer, matchesDistantPitcherRelease, parsePitcherPose } from './pitcherPoseGate';
 import { describe, expect, it } from 'vitest';
 import { PitcherPoseGate, PoseKeypoints } from './pitcherPoseGate';
 
@@ -44,6 +45,18 @@ function feedPitch(gate: PitcherPoseGate, startMs: number) {
 }
 
 describe('PitcherPoseGate', () => {
+  it('suggests a buffered scan from sparse motion without declaring a release', () => {
+    const gate = new PitcherPoseGate();
+    gate.ingest(pose([560, 500]), 100);
+    gate.ingest(pose([600, 350], 620), 600);
+    gate.ingest(pose([380, 320]), 1100);
+    gate.ingest(pose([375, 550]), 1600);
+    gate.ingest(pose([375, 550]), 2100);
+    expect(gate.releases).toHaveLength(0);
+    expect(gate.findBufferedReleaseHint(900, 1200)).toBe(1100);
+    expect(gate.findBufferedReleaseHint(1100, 2200)).toBeUndefined();
+  });
+
   it('blocks pre-release windup frames once a release is detected, and does not wipe out tracks if no release fired', () => {
     const gate = new PitcherPoseGate();
     const t0 = feedIdle(gate, 0, 30);
@@ -109,4 +122,82 @@ describe('PitcherPoseGate', () => {
     // 球已脫手飛離手腕 -> 放行開計
     expect(gate.isBallStillInHand(460, 480, 1050)).toBe(false);
   });
+});
+
+
+it('rejects a catch at a foreground ankle without filling the entire pose box', () => {
+  const pose: [number, number, number][] = Array.from({ length: 17 }, () => [0, 0, 0]);
+  pose[0] = [260, 165, 0.95];
+  pose[5] = [245, 210, 0.95];
+  pose[6] = [275, 210, 0.95];
+  pose[11] = [250, 310, 0.95];
+  pose[12] = [270, 310, 0.95];
+  pose[13] = [215, 350, 0.95];
+  pose[15] = [172, 390, 0.95];
+  expect(isForegroundPitcherEndpoint(pose, 174, 390, 720)).toBe(true);
+  expect(isForegroundPitcherEndpoint(pose, 260, 166, 720)).toBe(true);
+  expect(isForegroundPitcherEndpoint(pose, 175, 220, 720)).toBe(false);
+});
+
+it('requires a catch behind home plate to reach a visible foreground wrist', () => {
+  const catcher = pose([540, 430]);
+  expect(isNearCatcherGlove(catcher, 545, 420, 1080)).toBe(true);
+  expect(isNearCatcherGlove(catcher, 740, 395, 1080)).toBe(false);
+  expect(isNearCatcherGlove(null, 545, 420, 1080)).toBe(false);
+});
+
+it('verifies a release beyond the throwing wrist without accepting a later point in the flight', () => {
+  const player: [number, number, number][] = Array.from({ length: 17 }, () => [0, 0, 0]);
+  player[8] = [260, 528, 0.99];
+  player[10] = [294, 486, 0.97];
+  expect(isNearPitcherRelease(player, 312, 443, 1172)).toBe(true);
+  expect(isNearPitcherRelease(player, 365, 461, 1172)).toBe(false);
+  expect(isNearPitcherRelease(player, 285, 541, 1172)).toBe(false);
+  player[8][2] = 0.2;
+  expect(isNearPitcherRelease(player, 312, 443, 1172)).toBe(false);
+});
+
+it('guards the catch against a foreground player folded into the follow-through', () => {
+  const player: [number, number, number][] = Array.from({ length: 17 }, () => [0, 0, 0]);
+  player[5] = [197, 572, 0.91];
+  player[6] = [243, 568, 0.91];
+  player[9] = [185, 638, 0.73];
+  player[10] = [271, 632, 0.71];
+  player[11] = [223, 592, 0.98];
+  expect(isOutsideForegroundPlayer(player, 275, 647)).toBe(false);
+  expect(isOutsideForegroundPlayer(player, 441, 492)).toBe(true);
+  expect(isOutsideForegroundPlayer(null, 441, 492)).toBe(false);
+});
+
+it('selects the smaller pitcher away from the foreground catcher', () => {
+  const people = [
+    { x: 530, y: 450, width: 200, height: 330 },
+    { x: 470, y: 265, width: 50, height: 105 },
+    { x: 930, y: 230, width: 90, height: 150 },
+  ];
+  const data = new Float32Array(56 * people.length);
+  people.forEach(({ x, y, width, height }, index) => {
+    [x, y, width, height, 0.95, x, y, 0.95].forEach((value, field) => {
+      data[field * people.length + index] = value;
+    });
+  });
+  const map = { padX: 0, padY: 0, scale: 1, origW: 1000, origH: 600 };
+  expect(parsePitcherPose(data, people.length, map)?.[0][0]).toBe(530);
+  expect(parsePitcherPose(data, people.length, map, 0.3, true)?.[0][0]).toBe(470);
+  expect(parsePitcherPose(new Float32Array([530, 450, 200, 330, 0.95]), 1, map, 0.3, true)).toBeNull();
+});
+
+it('requires both release timing and proximity to the distant throwing hand', () => {
+  const events = [{ releaseMs: 600, throwingHand: 'R' as const, score: 12, wristX: 450, wristY: 250 }];
+  expect(matchesDistantPitcherRelease(events, 620, 460, 260, 600)).toBe(true);
+  expect(matchesDistantPitcherRelease(events, 345, 460, 260, 600)).toBe(false);
+  expect(matchesDistantPitcherRelease(events, 620, 550, 480, 600)).toBe(false);
+});
+
+it('distinguishes the distant pitcher from a foreground catcher in the mound crop', () => {
+  const foreground = pose([540, 420]);
+  const pitcher = foreground.map(([x, y, confidence]) => [x * 0.4, y * 0.4, confidence] as const);
+  expect(isDistantPitcherPose(pitcher, foreground, 1080)).toBe(true);
+  expect(isDistantPitcherPose(foreground, foreground, 1080)).toBe(false);
+  expect(isDistantPitcherPose(null, foreground, 1080)).toBe(false);
 });

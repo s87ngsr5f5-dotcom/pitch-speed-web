@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreImage
 import Foundation
 import Photos
 import QuartzCore
@@ -15,7 +16,13 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var activeFps: Int = 60
     @Published var isModelReady = false
     @Published var statusText = "準備中..."
+    @Published var reviewFrame: UIImage?
+    @Published var isReviewingImport = false
+    private var importedTimelines: [UUID: (url: URL, timestampMs: Double)] = [:]
+    private var reviewToken = UUID()
+    private var liveSuspended = false
     @Published var liveDots: [CGPoint] = []
+    @Published private(set) var liveEstimate: MeasuredPitch?
     @Published var currentPitch: MeasuredPitch?
     @Published var pitchHistory: [MeasuredPitch] = []
     @Published var videoSize: CGSize = CGSize(width: 720, height: 1280)
@@ -26,21 +33,110 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var distanceMeters: Double = 18.44
     @Published var preferredFps: Int = 60
     @Published var autoSaveToPhotos: Bool = true
-    @Published var voiceAnnounce: Bool = true
 
     private let videoQueue = DispatchQueue(label: "com.smartscout.camera.video", qos: .userInteractive)
-    private let detector = CoreMLBallDetector()
+    private let inferenceQueue = DispatchQueue(label: "com.smartscout.camera.inference", qos: .userInitiated)
+    private let modelLoad = DispatchGroup()
+    private var detector: CoreMLBallDetector?
+    private var availableModes: Set<DetectorModelMode> = []
+    private var inferencePending = false
+    private var startRequest: UUID?
     private let physics = PitchPhysicsEngine()
     /// 投手骨架出手閘門：球還在手上（準備期 / 抬腿期）一律不測速
-    private let poseGate = PitcherPoseGate()
+    private var poseGate = PitcherPoseGate()
+    private var liveReleases: [PoseReleaseEvent] = []
 
+    private let temporalQueue = DispatchQueue(label: "com.smartscout.camera.temporal", qos: .userInitiated)
+    private var liveMotionFrames: [TemporalBallTracker.Frame] = []
+    private var flightCalibration: FlightCalibration?
+    private var calibrationToken = UUID()
+    private var calibratedScanPending = false
+    private var lastCalibrationScanMs = -Double.infinity
+    private var lastCalibratedArrivalMs = -Double.infinity
+    private var lastPreviewSize = CGSize.zero
+    private var livePoseAngle: CameraAngleMode = .behindPitcher
+    private var liveDistance: Double = 18.44
+    private var pendingLiveRefinements = 0
+    private var lastPoseRefinementMs = -Double.infinity
+    private var lastQuickReleaseMs = -Double.infinity
+    private var lastLivePitchReleaseMs = -Double.infinity
     private var activeTrack: [BallDetectionSample] = []
-    private var flushWorkItem: DispatchWorkItem?
+    private var ballReleaseHint: MeasuredPitch?
     private var nextPitchNumber: Int = 1
 
+    func setFlightCalibration(_ calibration: FlightCalibration?) {
+        currentPitch = nil
+        liveEstimate = nil
+        liveDots = []
+        statusText = calibration == nil ? "等待投球" : "校準完成，等待投球"
+        videoQueue.async {
+            self.resetCaptureWindow()
+            self.flightCalibration = calibration
+        }
+    }
+
+    // Only the capture queue mutates the buffer. Old inference jobs retain their own gate.
+    private func resetCaptureWindow() {
+        calibrationToken = UUID()
+        calibratedScanPending = false
+        lastCalibrationScanMs = -.infinity
+        lastCalibratedArrivalMs = -.infinity
+        lastPoseRefinementMs = -.infinity
+        lastQuickReleaseMs = -.infinity
+        lastLivePitchReleaseMs = -.infinity
+        liveMotionFrames.removeAll()
+        activeTrack.removeAll()
+        recentBallFrames.removeAll()
+        staticBallBins.removeAll()
+        ballReleaseHint = nil
+        liveReleases.removeAll()
+        poseGate = PitcherPoseGate()
+        DispatchQueue.main.async {
+            self.liveEstimate = nil
+            self.liveDots = []
+        }
+    }
+
+    private func scanCalibratedFlight(_ calibration: FlightCalibration, at time: Double, size: CGSize) {
+        guard !calibratedScanPending, time - lastCalibrationScanMs >= 300,
+              let first = liveMotionFrames.first, time - first.timestampMs >= 420 else { return }
+        calibratedScanPending = true
+        lastCalibrationScanMs = time
+        let token = calibrationToken
+        let frames = liveMotionFrames.filter { time - $0.timestampMs <= 3000 }
+        let left = max(0, min(calibration.release.x - calibration.releaseHalfWidth,
+                              calibration.arrival.x - calibration.arrivalHalfWidth) - 0.04)
+        let right = min(1, max(calibration.release.x + calibration.releaseHalfWidth,
+                               calibration.arrival.x + calibration.arrivalHalfWidth) + 0.04)
+        let releaseMs = calibration.angle == .behindPitcher ? liveReleases.reversed().first {
+            time - $0.releaseMs >= 750 && time - $0.releaseMs <= 2450
+        }?.releaseMs : nil
+        temporalQueue.async {
+            func measureTracks(near release: Double?) -> [CalibratedFlight] {
+                TemporalBallTracker.tracks(in: frames, videoSize: size, releaseMs: release,
+                                           horizontalBounds: Double(left)...Double(right), cameraAngle: calibration.angle)
+                    .filter { $0.count >= 8 }.compactMap { calibration.measure($0, videoSize: size) }
+            }
+            let guided = measureTracks(near: releaseMs)
+            let measurements = guided.isEmpty && releaseMs != nil ? measureTracks(near: nil) : guided
+            self.videoQueue.async {
+                guard self.calibrationToken == token else { return }
+                self.calibratedScanPending = false
+                guard !self.liveSuspended,
+                      let result = measurements.filter({ $0.arrivalMs > self.lastCalibratedArrivalMs + 1050 })
+                    .min(by: { $0.arrivalMs < $1.arrivalMs }) else { return }
+                self.lastCalibratedArrivalMs = result.arrivalMs
+                DispatchQueue.main.async {
+                    self.statusText = String(format: "平均球速 %.1f km/h（影格範圍 %.1f–%.1f）",
+                                             result.averageKmh, result.minKmh, result.maxKmh)
+                }
+            }
+        }
+    }
+
     // Rolling 90-frame static background pixel-bin suppressor (prevents lights/logos stealing the ball)
-    private var recentBinWindow: [Set<Int>] = []
-    private var binCounts: [Int: Int] = [:]
+    private var recentBallFrames: [[BallDetectionSample]] = []
+    private var staticBallBins: Set<Int> = []
 
     // Rolling hardware H.264 AVAssetWriter segment recorder (never interrupts camera!)
     private var assetWriter: AVAssetWriter?
@@ -51,58 +147,66 @@ final class CameraManager: NSObject, ObservableObject {
 
     override init() {
         super.init()
-        self.isModelReady = detector.isReady
-        if !detector.hasModel(.highRes640) && detector.hasModel(.fast320) {
-            self.modelMode = .fast320
+        modelLoad.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            let detector = CoreMLBallDetector()
+            self.videoQueue.async {
+                self.detector = detector
+                self.modelLoad.leave()
+                DispatchQueue.main.async {
+                    self.availableModes = Set(DetectorModelMode.allCases.filter { detector.hasModel($0) })
+                    self.isModelReady = detector.isReady
+                    if !detector.hasModel(.highRes640) && detector.hasModel(.fast320) {
+                        self.modelMode = .fast320
+                    }
+                    if self.isRunning && !self.isReviewingImport {
+                        self.statusText = detector.isReady
+                            ? "\(self.activeFps)fps \(self.modelMode.label) 等待投球" : "正在使用影格差分測速"
+                    }
+                }
+            }
         }
-        self.statusText = detector.isReady ? "60fps \(modelMode.label) 待命中" : "尚未載入 CoreML 模型"
     }
 
     func toggleModelMode() {
         let target: DetectorModelMode = (modelMode == .highRes640) ? .fast320 : .highRes640
-        guard detector.hasModel(target) else { return }
+        guard availableModes.contains(target) else { return }
         modelMode = target
         videoQueue.async { [weak self] in
-            self?.recentBinWindow.removeAll()
-            self?.binCounts.removeAll()
+            self?.recentBallFrames.removeAll()
+            self?.staticBallBins.removeAll()
             self?.activeTrack.removeAll()
         }
         statusText = "\(activeFps)fps \(target.label) 連續測速中"
     }
 
-    /// 切換投球距離：18.44m（成棒/青棒）→ 16.0m（青少棒）→ 14.0m（少棒）
-    func cycleDistance() {
-        if abs(distanceMeters - 18.44) < 0.1 {
-            distanceMeters = 16.0
-        } else if abs(distanceMeters - 16.0) < 0.1 {
-            distanceMeters = 14.0
-        } else {
-            distanceMeters = 18.44
-        }
-    }
-
     /// 切換 60fps / 120fps 高速錄影（若裝置支援 120fps，時間誤差可減半）
     func toggleHighSpeedFps() {
+        guard isRunning else { return }
         preferredFps = (preferredFps == 60) ? 120 : 60
         videoQueue.async { [weak self] in
             guard let self else { return }
             self.finishCurrentSegment(saveToPhotos: false)
             if self.session.isRunning { self.session.stopRunning() }
-            for input in self.session.inputs { self.session.removeInput(input) }
-            for output in self.session.outputs { self.session.removeOutput(output) }
             self.configureSession()
         }
     }
 
     func start() {
-        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
-            guard let self else { return }
-            guard granted else {
-                DispatchQueue.main.async { self.statusText = "請在設定中開啟相機權限" }
-                return
-            }
-            self.videoQueue.async {
-                self.configureSession()
+        videoQueue.async { [weak self] in
+            guard let self, !self.session.isRunning, self.startRequest == nil else { return }
+            let request = UUID()
+            self.startRequest = request
+            AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+                self?.videoQueue.async { [weak self] in
+                    guard let self, self.startRequest == request else { return }
+                    self.startRequest = nil
+                    guard granted else {
+                        DispatchQueue.main.async { self.statusText = "請在設定中開啟相機權限" }
+                        return
+                    }
+                    self.configureSession()
+                }
             }
         }
     }
@@ -110,6 +214,8 @@ final class CameraManager: NSObject, ObservableObject {
     func stop() {
         videoQueue.async { [weak self] in
             guard let self else { return }
+            self.startRequest = nil
+            self.resetCaptureWindow()
             self.finishCurrentSegment(saveToPhotos: false)
             if self.session.isRunning {
                 self.session.stopRunning()
@@ -119,7 +225,11 @@ final class CameraManager: NSObject, ObservableObject {
     }
 
     private func configureSession() {
+        resetCaptureWindow()
+        DispatchQueue.main.async { self.isRunning = false }
         session.beginConfiguration()
+        for input in session.inputs { session.removeInput(input) }
+        for output in session.outputs { session.removeOutput(output) }
         session.sessionPreset = .inputPriority
 
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
@@ -133,19 +243,16 @@ final class CameraManager: NSObject, ObservableObject {
 
         let targetFps = Double(preferredFps)
         var chosenFormat: AVCaptureDevice.Format?
-        var chosenFps: Double = 60.0
+        var chosenFps: Double = 0
         for format in device.formats {
             let dims = CMVideoFormatDescriptionGetDimensions(format.formatDescription)
             guard dims.width >= 1280, dims.width <= 1920 else { continue }
             for range in format.videoSupportedFrameRateRanges {
-                if range.maxFrameRate >= targetFps {
-                    if chosenFormat == nil || dims.width == 1280 {
-                        chosenFormat = format
-                        chosenFps = min(targetFps, range.maxFrameRate)
-                    }
-                } else if chosenFormat == nil && range.maxFrameRate >= 60.0 {
+                let fps = min(targetFps, floor(range.maxFrameRate))
+                guard fps >= range.minFrameRate, fps >= 24 else { continue }
+                if fps > chosenFps || (fps == chosenFps && dims.width == 1280) {
                     chosenFormat = format
-                    chosenFps = min(60.0, range.maxFrameRate)
+                    chosenFps = fps
                 }
             }
         }
@@ -173,20 +280,25 @@ final class CameraManager: NSObject, ObservableObject {
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: videoQueue)
 
-        if session.canAddOutput(output) {
-            session.addOutput(output)
-            if let conn = output.connection(with: .video), conn.isVideoOrientationSupported {
-                conn.videoOrientation = .portrait
-            }
+        guard session.canAddOutput(output) else {
+            session.commitConfiguration()
+            DispatchQueue.main.async { self.statusText = "無法讀取相機影格，請重新開啟相機" }
+            return
+        }
+        session.addOutput(output)
+        if let conn = output.connection(with: .video), conn.isVideoOrientationSupported {
+            conn.videoOrientation = .portrait
         }
 
         session.commitConfiguration()
         session.startRunning()
-
+        let running = session.isRunning
+        let period = CMTimeGetSeconds(device.activeVideoMinFrameDuration)
+        let fps = period.isFinite && period > 0 ? Int((1 / period).rounded()) : max(30, Int(chosenFps))
         DispatchQueue.main.async {
-            self.activeFps = Int(chosenFps.rounded())
-            self.isRunning = true
-            self.statusText = self.detector.isReady ? "\(self.activeFps)fps \(self.modelMode.label) 連續測速待命中" : "相機已啟動（等待模型）"
+            self.activeFps = fps
+            self.isRunning = running
+            self.statusText = running ? "\(fps)fps 等待投球" : "相機啟動失敗，請重試"
         }
     }
 
@@ -228,7 +340,7 @@ final class CameraManager: NSObject, ObservableObject {
         if let input = writerInput, input.isReadyForMoreMediaData, assetWriter?.status == .writing {
             input.append(sampleBuffer)
         }
-        if activeTrack.isEmpty && Date().timeIntervalSince(segmentStartedAt) >= 6.0 {
+        if activeTrack.isEmpty && pendingLiveRefinements == 0 && Date().timeIntervalSince(segmentStartedAt) >= 6.0 {
             finishCurrentSegment(saveToPhotos: false)
         }
     }
@@ -380,9 +492,11 @@ final class CameraManager: NSObject, ObservableObject {
 
             let subText = CATextLayer()
             subText.string = String(
-                format: "VB %+.1f cm  |  HB %+.1f cm  |  %d rpm  |  效率 %d%%  |  SD %@",
-                pitch.verticalBreakCm, pitch.horizontalBreakCm, pitch.totalSpinRpm, pitch.efficiencyPct, pitch.spinDirection
+                format: "VB %+.1f cm    HB %+.1f cm", pitch.verticalBreakCm, pitch.horizontalBreakCm
             )
+            if let spin = pitch.totalSpinRpm, let efficiency = pitch.efficiencyPct, let direction = pitch.spinDirection {
+                subText.string = (subText.string as? String ?? "") + "    \(spin) rpm   \(efficiency)%   \(direction)"
+            }
             subText.fontSize = max(14, w * 0.025)
             subText.foregroundColor = UIColor(white: 0.85, alpha: 0.95).cgColor
             subText.alignmentMode = .left
@@ -451,6 +565,10 @@ final class CameraManager: NSObject, ObservableObject {
         if t.a == 0 && t.b == 1 && t.c == -1 && t.d == 0 { return .right }
         if t.a == 0 && t.b == -1 && t.c == 1 && t.d == 0 { return .left }
         if t.a == -1 && t.b == 0 && t.c == 0 && t.d == -1 { return .down }
+        if t.a == -1 && t.b == 0 && t.c == 0 && t.d == 1 { return .upMirrored }
+        if t.a == 1 && t.b == 0 && t.c == 0 && t.d == -1 { return .downMirrored }
+        if t.a == 0 && t.b == 1 && t.c == 1 && t.d == 0 { return .leftMirrored }
+        if t.a == 0 && t.b == -1 && t.c == -1 && t.d == 0 { return .rightMirrored }
         return .up
     }
 
@@ -460,35 +578,43 @@ final class CameraManager: NSObject, ObservableObject {
         return (bx & 0xFFFF) << 16 | (by & 0xFFFF)
     }
 
-    private func updateLiveStaticBins(candidates: [BallDetectionSample]) {
-        var frameBins = Set<Int>()
-        for c in candidates {
-            frameBins.insert(Self.binKey(x: c.x, y: c.y))
-        }
-        recentBinWindow.append(frameBins)
-        for b in frameBins {
-            binCounts[b, default: 0] += 1
-        }
-        if recentBinWindow.count > 90 {
-            let old = recentBinWindow.removeFirst()
-            for b in old {
-                if let cnt = binCounts[b], cnt > 1 {
-                    binCounts[b] = cnt - 1
-                } else {
-                    binCounts.removeValue(forKey: b)
-                }
+    private static func persistentBackgroundBins(_ frames: [[BallDetectionSample]]) -> Set<Int> {
+        var byBin: [Int: [BallDetectionSample]] = [:]
+        for frame in frames {
+            var seen = Set<Int>()
+            for ball in frame {
+                let key = binKey(x: ball.x, y: ball.y)
+                if seen.insert(key).inserted { byBin[key, default: []].append(ball) }
             }
         }
+        return Set(byBin.compactMap { entry in
+            let samples = entry.value
+            guard samples.count >= 6, let first = samples.first, let last = samples.last,
+                  last.timestampMs - first.timestampMs >= 450 else { return nil }
+            let trim = samples.count / 10
+            func spread(_ sorted: [CGFloat]) -> CGFloat {
+                sorted[sorted.count - 1 - trim] - sorted[trim]
+            }
+            let sizes = samples.map { max($0.width, $0.height) }.sorted()
+            let centerSpread = hypot(spread(samples.map { $0.x }.sorted()), spread(samples.map { $0.y }.sorted()))
+            return centerSpread <= 4 && spread(sizes) <= max(2, sizes[sizes.count / 2] * 0.24) ? entry.key : nil
+        })
+    }
+
+    private func updateLiveStaticBins(candidates: [BallDetectionSample]) {
+        recentBallFrames.append(candidates)
+        if recentBallFrames.count > 90 { recentBallFrames.removeFirst() }
+        staticBallBins = Self.persistentBackgroundBins(recentBallFrames)
     }
 
     private func selectBestDynamicCandidate(
         candidates: [BallDetectionSample],
-        staticCounts: [Int: Int],
+        staticBins: Set<Int>,
         track: [BallDetectionSample],
         frameWidth: CGFloat,
         primaryConf: Float
     ) -> BallDetectionSample? {
-        let dynamic = candidates.filter { (staticCounts[Self.binKey(x: $0.x, y: $0.y)] ?? 0) < 6 }
+        let dynamic = candidates.filter { !staticBins.contains(Self.binKey(x: $0.x, y: $0.y)) }
         guard !dynamic.isEmpty else { return nil }
         let ts = dynamic[0].timestampMs
         let inFlight = track.count >= 2 && (ts - track.last!.timestampMs) <= PitchPhysicsEngine.maxSampleGapMs
@@ -515,62 +641,215 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - Offline Video Import Analysis (Auto 640px -> 320px Fallback on Neural Engine)
 
+    func showPitch(_ pitch: MeasuredPitch) {
+        liveEstimate = nil
+        currentPitch = pitch
+        guard let location = importedTimelines[pitch.id] else {
+            returnToCamera()
+            return
+        }
+        let token = UUID()
+        reviewToken = token
+        isReviewingImport = true
+        reviewFrame = nil
+        liveDots = []
+        videoQueue.async { [weak self] in self?.liveSuspended = true }
+        temporalQueue.async { [weak self] in
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: location.url))
+            generator.appliesPreferredTrackTransform = true
+            let tolerance = CMTime(value: 1, timescale: 120)
+            generator.requestedTimeToleranceBefore = tolerance
+            generator.requestedTimeToleranceAfter = tolerance
+            let time = CMTime(seconds: location.timestampMs / 1000, preferredTimescale: 60000)
+            let frame = (try? generator.copyCGImage(at: time, actualTime: nil)).map { UIImage(cgImage: $0) }
+            DispatchQueue.main.async {
+                guard let self, self.reviewToken == token else { return }
+                self.reviewFrame = frame
+            }
+        }
+    }
+
+    func returnToCamera() {
+        reviewToken = UUID()
+        reviewFrame = nil
+        isReviewingImport = false
+        videoQueue.async { [weak self] in
+            self?.resetCaptureWindow()
+            self?.liveSuspended = false
+        }
+    }
+
     func analyzeImportedVideo(url: URL) {
         let preferred = self.modelMode
+        let angle = cameraAngle
+        let distance = distanceMeters
         DispatchQueue.main.async {
             self.statusText = "正在用 Apple Neural Engine (\(preferred.label)) 高速掃描影片..."
             self.liveDots = []
         }
-        videoQueue.async { [weak self] in
-            guard let self else { return }
+        modelLoad.notify(queue: videoQueue) { [weak self] in
+            guard let self, let detector = self.detector else { return }
+            self.resetCaptureWindow()
             let modesToTry: [DetectorModelMode] = preferred == .highRes640 ? [.highRes640, .fast320] : [.fast320, .highRes640]
             let importGate = PitcherPoseGate()
+            let distantGate = PitcherPoseGate()
+            var distantReleases: [Double: PoseReleaseEvent] = [:]
             var poseScanned = false
+            var temporalTracks: [[BallDetectionSample]] = []
+            var exclusions: [Double: TemporalBallTracker.Exclusion] = [:]
+            var catcherGloves: [Double: PitcherPoseGate.CatcherGlove] = [:]
+            var distantArms: [Double: [TemporalBallTracker.ReleaseArm]] = [:]
 
-            for mode in modesToTry where self.detector.hasModel(mode) {
+            for mode in modesToTry where detector.hasModel(mode) {
                 let asset = AVURLAsset(url: url)
                 guard let track = asset.tracks(withMediaType: .video).first,
                       let reader = try? AVAssetReader(asset: asset) else {
                     continue
                 }
                 let orientation = Self.orientation(for: track.preferredTransform)
+                let imageContext = orientation == .up ? nil : CIContext(options: [.cacheIntermediates: false])
+                var orientedBuffer: CVPixelBuffer?
+                func upright(_ raw: CVPixelBuffer) -> CVPixelBuffer? {
+                    guard let imageContext else { return raw }
+                    let image = CIImage(cvPixelBuffer: raw).oriented(orientation)
+                    let extent = image.extent.integral
+                    let width = Int(extent.width)
+                    let height = Int(extent.height)
+                    if orientedBuffer == nil {
+                        let attributes: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+                        let status = CVPixelBufferCreate(
+                            kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                            attributes as CFDictionary, &orientedBuffer
+                        )
+                        guard status == kCVReturnSuccess else { return nil }
+                    }
+                    guard let orientedBuffer else { return nil }
+                    let transform = CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
+                    imageContext.render(image.transformed(by: transform), to: orientedBuffer)
+                    return orientedBuffer
+                }
                 let output = AVAssetReaderTrackOutput(
                     track: track,
                     outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
                 )
+                guard reader.canAdd(output) else { continue }
                 reader.add(output)
-                reader.startReading()
+                guard reader.startReading() else { continue }
 
                 var perFrame: [[BallDetectionSample]] = []
                 var frameTs: [Double] = []
-                var counts: [Int: Int] = [:]
+                var temporalFrames: [TemporalBallTracker.Frame] = []
                 var w: CGFloat = 720
                 var h: CGFloat = 1280
+                func hasDistantRelease(at timestampMs: Double, point: CGPoint) -> Bool {
+                    let nearRelease = distantReleases.values.contains { event in
+                        let delta = timestampMs - event.releaseMs
+                        guard delta >= -100, delta <= 150, let wrist = event.wrist else { return false }
+                        return hypot(point.x - wrist.x, point.y - wrist.y) <= min(w, h) * 0.11
+                    }
+                    return nearRelease && distantArms.contains { entry in
+                        entry.key >= timestampMs - 70 && entry.key <= timestampMs + 35 &&
+                            entry.value.contains { $0.containsRelease(point, imageHeight: h) }
+                    }
+                }
+                func scanTemporalWindow() {
+                    guard let first = temporalFrames.first, let last = temporalFrames.last else { return }
+                    let anchor = angle == .behindPitcher ? importGate.releases.last { release in
+                        release.releaseMs >= first.timestampMs && release.releaseMs <= last.timestampMs - 300
+                    } : nil
+                    let candidates = TemporalBallTracker.tracks(
+                        in: temporalFrames, videoSize: CGSize(width: w, height: h), releaseMs: anchor?.releaseMs, cameraAngle: angle)
+                    func hasVerifiedEndpoints(_ candidate: [BallDetectionSample]) -> Bool {
+                        guard let first = candidate.first, let last = candidate.last else { return false }
+                        let point = CGPoint(x: last.x, y: last.y)
+                        if angle == .behindCatcher {
+                            guard hasDistantRelease(at: first.timestampMs, point: CGPoint(x: first.x, y: first.y))
+                            else { return false }
+                            return temporalFrames.contains { frame in
+                                abs(frame.timestampMs - last.timestampMs) <= 50 &&
+                                    catcherGloves[frame.timestampMs]?.contains(point) == true
+                            }
+                        }
+                        let arrivalFrames = temporalFrames.filter { frame in
+                            frame.timestampMs >= last.timestampMs - 145 && frame.timestampMs <= last.timestampMs + 30
+                        }.prefix(6)
+                        return arrivalFrames.contains { frame in
+                            guard let foreground = frame.exclusion?.foreground, !foreground.contains(point),
+                                  let (image, bounds) = frame.catcherImage(around: angle == .behindCatcher ? nil : point, videoSize: CGSize(width: w, height: h))
+                            else { return false }
+                            return importGate.catcherGlove(in: image, videoBounds: bounds)?.contains(point) == true
+                        }
+                    }
+                    let best = angle == .behindCatcher ? candidates.first(where: hasVerifiedEndpoints)
+                        : candidates.prefix(5).first(where: hasVerifiedEndpoints)
+                    if let best {
+                        temporalTracks.append(best)
+                        if angle == .behindCatcher || self.physics.finalizePitch(
+                            detections: best, videoWidth: w, videoHeight: h, cameraAngle: angle,
+                            distanceMeters: distance, pitchNumber: self.nextPitchNumber, adjustForSparseDetections: false
+                        ) != nil { return }
+                    }
+                    guard angle == .behindPitcher, let anchor else { return }
+                    for left in [0.02, 0.2, 0.38, 0.56, 0.78] {
+                        let corridor = left...min(left + 0.22, 0.98)
+                        let focused = TemporalBallTracker.tracks(
+                            in: temporalFrames, videoSize: CGSize(width: w, height: h), releaseMs: anchor.releaseMs,
+                            horizontalBounds: corridor, differenceIntervalMs: 66.7
+                        )
+                        if let rising = focused.first(where: { track in
+                            guard track.count >= 10, let first = track.first, let last = track.last else { return false }
+                            let rise = first.y - last.y
+                            return rise >= h * 0.09 && abs(last.x - first.x) <= rise * 0.65 &&
+                                max(first.width, first.height) >= max(last.width, last.height) * 1.45 &&
+                                hasVerifiedEndpoints(track)
+                        }) {
+                            temporalTracks.append(rising)
+                        }
+                    }
+                }
 
-                while let sb = output.copyNextSampleBuffer(),
-                      let pb = CMSampleBufferGetImageBuffer(sb) {
+                while let sb = output.copyNextSampleBuffer() {
+                    guard let raw = CMSampleBufferGetImageBuffer(sb), let pb = upright(raw) else { continue }
                     w = CGFloat(CVPixelBufferGetWidth(pb))
                     h = CGFloat(CVPixelBufferGetHeight(pb))
                     let tsMs = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb)) * 1000.0
                     if !poseScanned {
-                        importGate.process(pixelBuffer: pb, timestampMs: tsMs, orientation: orientation)
-                    }
-                    let cands = self.detector.detectTopK(pixelBuffer: pb, timestampMs: tsMs, mode: mode)
-                    perFrame.append(cands)
-                    frameTs.append(tsMs)
-                    var seen = Set<Int>()
-                    for c in cands {
-                        let k = Self.binKey(x: c.x, y: c.y)
-                        if seen.insert(k).inserted {
-                            counts[k, default: 0] += 1
+                        importGate.process(pixelBuffer: pb, timestampMs: tsMs)
+                        if angle == .behindPitcher {
+                            exclusions[tsMs] = importGate.temporalExclusion(atMs: tsMs)
+                        } else {
+                            catcherGloves[tsMs] = importGate.catcherGlove(atMs: tsMs, frameHeight: h)
+                            distantGate.process(pixelBuffer: pb, timestampMs: tsMs, distantPitcher: true)
+                            if let arms = distantGate.temporalExclusion(atMs: tsMs)?.releaseArms, !arms.isEmpty {
+                                distantArms[tsMs] = arms
+                            }
+                            for event in distantGate.releases { distantReleases[event.releaseMs] = event }
+                        }
+                        if tsMs - (temporalFrames.last?.timestampMs ?? -.infinity) >= (activeFps <= 40 ? 1 : 27),
+                           let frame = TemporalBallTracker.Frame(
+                            pixelBuffer: pb, timestampMs: tsMs,
+                            exclusion: angle == .behindPitcher
+                              ? importGate.temporalExclusion(atMs: tsMs) : distantGate.temporalExclusion(atMs: tsMs)
+                           ) {
+                            temporalFrames.append(frame)
+                            if let first = temporalFrames.first, tsMs - first.timestampMs >= 3200 {
+                                scanTemporalWindow()
+                                temporalFrames.removeAll { tsMs - $0.timestampMs > 1400 }
+                            }
                         }
                     }
+                    let cands = detector.detectTopK(pixelBuffer: pb, timestampMs: tsMs, mode: mode)
+                    perFrame.append(cands)
+                    frameTs.append(tsMs)
                 }
+                if !poseScanned { scanTemporalWindow() }
                 poseScanned = true
 
+                // Observe recurring background before the release gate removes idle frames.
+                let staticBins = Self.persistentBackgroundBins(perFrame)
                 // 出手閘門：只在投手真正出手後的窗口內接受球點
                 let poseSeen = frameTs.contains { importGate.isPoseAvailable(nearMs: $0) }
-                if poseSeen && !importGate.releases.isEmpty {
+                if angle == .behindPitcher && poseSeen && !importGate.releases.isEmpty {
                     for i in perFrame.indices where !importGate.isMeasurementAllowed(atMs: frameTs[i]) {
                         perFrame[i] = []
                     }
@@ -580,7 +859,7 @@ final class CameraManager: NSObject, ObservableObject {
                 for cands in perFrame {
                     if let hit = self.selectBestDynamicCandidate(
                         candidates: cands,
-                        staticCounts: counts,
+                        staticBins: staticBins,
                         track: selected,
                         frameWidth: w,
                         primaryConf: mode.defaultConfidence
@@ -589,23 +868,54 @@ final class CameraManager: NSObject, ObservableObject {
                     }
                 }
 
-                if let pitch = self.physics.finalizePitch(
-                    detections: selected,
-                    videoWidth: w,
-                    videoHeight: h,
-                    cameraAngle: self.cameraAngle,
-                    distanceMeters: self.distanceMeters,
-                    pitchNumber: self.nextPitchNumber
-                ) {
-                    self.nextPitchNumber += 1
+                let start = frameTs.first ?? 0
+                let end = frameTs.last ?? start
+                var results: [(MeasuredPitch, Double)] = []
+                for window in stride(from: start, through: end, by: 1800.0) {
+                    let range = window...(window + 3200)
+                    let yoloTrack = selected.filter { range.contains($0.timestampMs) }
+                    let temporalCandidates = temporalTracks.filter { track in
+                        guard let first = track.first, let last = track.last else { return false }
+                        return range.contains(first.timestampMs) && range.contains(last.timestampMs)
+                    }
+                    let trials = [(yoloTrack, true)] + temporalCandidates.map { ($0, false) }
+                    for (trial, sparse) in trials {
+                        guard let pitch = self.physics.finalizePitch(
+                                detections: trial, videoWidth: w, videoHeight: h, cameraAngle: angle,
+                                distanceMeters: distance, pitchNumber: self.nextPitchNumber,
+                                adjustForSparseDetections: sparse
+                              ) else { continue }
+                        let endpointTime = pitch.catchTimestampMs
+                        if results.contains(where: { abs($0.1 - endpointTime) < 1050 }) { continue }
+                        let endpoint = CGPoint(x: pitch.ribbon.endX * w, y: pitch.ribbon.endY * h)
+                        if angle == .behindPitcher && exclusions[endpointTime]?.body?.contains(endpoint) == true {
+                            continue
+                        }
+                        if angle == .behindCatcher {
+                            let reachedGlove = catcherGloves.contains { entry in
+                                abs(entry.key - endpointTime) <= 40 && entry.value.contains(endpoint)
+                            }
+                            let start = CGPoint(x: pitch.ribbon.startX * w, y: pitch.ribbon.startY * h)
+                            if !reachedGlove || !hasDistantRelease(at: pitch.releaseTimestampMs, point: start) { continue }
+                        }
+                        self.nextPitchNumber += 1
+                        results.append((pitch, endpointTime))
+                        break
+                    }
+                }
+
+                if !results.isEmpty {
+                    let ordered = results.sorted { $0.1 < $1.1 }
+                    let pitches = ordered.map { $0.0 }
+                    self.liveSuspended = true
                     DispatchQueue.main.async {
                         self.videoSize = CGSize(width: w, height: h)
-                        self.currentPitch = pitch
-                        self.pitchHistory.insert(pitch, at: 0)
-                        self.statusText = "完成 (\(mode.label))：\(String(format: "%.1f", pitch.speedKmh)) km/h · \(pitch.pitchType)"
-                        if self.voiceAnnounce {
-                            self.physics.speakPitch(pitch)
+                        for (pitch, timestamp) in ordered {
+                            self.importedTimelines[pitch.id] = (url, timestamp)
                         }
+                        if let first = pitches.first { self.showPitch(first) }
+                        self.pitchHistory.insert(contentsOf: pitches, at: 0)
+                        self.statusText = "完成 (\(mode.label))：\(pitches.count) 球"
                     }
                     return
                 }
@@ -619,42 +929,175 @@ final class CameraManager: NSObject, ObservableObject {
 
     // MARK: - Live Pitch Finalization
 
-    private func scheduleFlush(videoWidth: CGFloat, videoHeight: CGFloat) {
-        flushWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
+    private func scanUnmeasuredRelease(at time: Double, size: CGSize) {
+        guard pendingLiveRefinements == 0, let oldest = liveMotionFrames.first else { return }
+        let previous = max(lastPoseRefinementMs, lastLivePitchReleaseMs + 600)
+        let event = liveReleases.first {
+            $0.releaseMs > previous && $0.releaseMs >= oldest.timestampMs &&
+                time - $0.releaseMs >= 680 && time - $0.releaseMs <= 2300
+        }
+        let hint = ballReleaseHint.flatMap { pitch -> MeasuredPitch? in
+            guard pitch.releaseTimestampMs > previous, pitch.releaseTimestampMs >= oldest.timestampMs,
+                  time - pitch.catchTimestampMs >= 200 else { return nil }
+            return pitch
+        }
+        guard let release = event?.releaseMs ?? hint?.releaseTimestampMs else { return }
+        let quick = time - release < 1500
+        if quick {
+            guard release > lastQuickReleaseMs else { return }
+            lastQuickReleaseMs = release
+        } else {
+            lastPoseRefinementMs = release
+        }
+        pendingLiveRefinements += 1
+        let frames = liveMotionFrames.filter { abs($0.timestampMs - release) <= 1500 }
+        refineLiveWindow(frames, release: release, measured: event == nil ? hint : nil, angle: cameraAngle,
+                         releaseWrist: event?.wrist, quick: quick,
+                         distance: distanceMeters, size: size, pitchNumber: nextPitchNumber,
+                         saveToPhotos: autoSaveToPhotos)
+    }
+
+    private func refineLiveWindow(
+        _ frames: [TemporalBallTracker.Frame], release: Double, measured: MeasuredPitch?,
+        angle: CameraAngleMode, releaseWrist: CGPoint?, quick: Bool,
+        distance: Double, size: CGSize, pitchNumber: Int, saveToPhotos: Bool
+    ) {
+        let token = calibrationToken
+        temporalQueue.async { [weak self] in
             guard let self else { return }
-            let buffered = self.poseGate.filter(self.activeTrack)
-            self.activeTrack.removeAll()
-            DispatchQueue.main.async { self.liveDots = [] }
-
-            guard buffered.count >= 4 else { return }
-            guard let measured = self.physics.finalizePitch(
-                detections: buffered,
-                videoWidth: videoWidth,
-                videoHeight: videoHeight,
-                cameraAngle: self.cameraAngle,
-                distanceMeters: self.distanceMeters,
-                pitchNumber: self.nextPitchNumber
-            ) else { return }
-
-            self.nextPitchNumber += 1
-            let shouldSave = self.autoSaveToPhotos
-            self.finishCurrentSegment(saveToPhotos: shouldSave, pitchForBurnIn: measured) { saved in
-                var finalPitch = measured
-                finalPitch.savedToPhotos = saved
+            let pitch = self.findLivePitch(in: frames, near: release, measured: measured, angle: angle,
+                                           releaseWrist: releaseWrist, distance: distance, videoSize: size,
+                                           pitchNumber: pitchNumber)
+            self.videoQueue.async {
+                self.pendingLiveRefinements -= 1
+                guard self.calibrationToken == token, self.flightCalibration == nil, !self.liveSuspended,
+                      self.session.isRunning, self.cameraAngle == angle, self.distanceMeters == distance else { return }
+                if quick {
+                    if let pitch, pitch.releaseTimestampMs > self.lastLivePitchReleaseMs + 600 {
+                        DispatchQueue.main.async {
+                            guard !self.isReviewingImport else { return }
+                            self.liveEstimate = pitch
+                        }
+                    }
+                    return
+                }
+                guard var pitch, pitch.releaseTimestampMs > self.lastLivePitchReleaseMs + 600 else {
+                    DispatchQueue.main.async { self.liveEstimate = nil }
+                    return
+                }
+                self.lastLivePitchReleaseMs = pitch.releaseTimestampMs
+                pitch.pitchNumber = self.nextPitchNumber
+                self.nextPitchNumber += 1
+                let publishedPitch = pitch
                 DispatchQueue.main.async {
-                    self.currentPitch = finalPitch
-                    self.pitchHistory.insert(finalPitch, at: 0)
-                    self.statusText = saved ? "已自動存入 iPhone 相簿" : "\(self.activeFps)fps \(self.modelMode.label) 連續測速中"
-                    if self.voiceAnnounce {
-                        self.physics.speakPitch(finalPitch)
+                    self.liveEstimate = nil
+                    self.pitchHistory.insert(publishedPitch, at: 0)
+                    guard !self.isReviewingImport else { return }
+                    self.currentPitch = publishedPitch
+                    self.statusText = "\(self.activeFps)fps 等待投球"
+                }
+                self.finishCurrentSegment(saveToPhotos: saveToPhotos, pitchForBurnIn: publishedPitch) { saved in
+                    guard saved else { return }
+                    DispatchQueue.main.async {
+                        if let index = self.pitchHistory.firstIndex(where: { $0.id == publishedPitch.id }) {
+                            self.pitchHistory[index].savedToPhotos = true
+                        }
+                        if self.currentPitch?.id == publishedPitch.id {
+                            self.currentPitch?.savedToPhotos = true
+                        }
                     }
                 }
             }
         }
-        flushWorkItem = item
-        videoQueue.asyncAfter(deadline: .now() + 0.22, execute: item)
     }
+
+    private func findLivePitch(
+        in frames: [TemporalBallTracker.Frame], near release: Double, measured: MeasuredPitch?,
+        angle: CameraAngleMode, releaseWrist: CGPoint?, distance: Double, videoSize: CGSize, pitchNumber: Int
+    ) -> MeasuredPitch? {
+        guard let first = frames.first, let last = frames.last, first.timestampMs <= release else { return nil }
+        let videoWidth = videoSize.width
+        let videoHeight = videoSize.height
+        let candidates = TemporalBallTracker.tracks(
+            in: frames, videoSize: videoSize, releaseMs: release, cameraAngle: angle)
+        let maxEndpointDistance = min(videoWidth, videoHeight) * 0.08
+        let catcherPose = PitcherPoseGate()
+        let frameTimesMs = frames.map { $0.timestampMs }
+        var checkedArrivals = 0
+        for track in candidates {
+            guard let first = track.first, let end = track.last,
+                  abs(first.timestampMs - release) <= 150, track.count >= 8,
+                  last.timestampMs - end.timestampMs >= 200 else { continue }
+            if let measured {
+                guard abs(end.timestampMs - measured.catchTimestampMs) <= 150,
+                      hypot(first.x - measured.ribbon.startX * videoWidth,
+                            first.y - measured.ribbon.startY * videoHeight) <= maxEndpointDistance,
+                      hypot(end.x - measured.ribbon.endX * videoWidth,
+                            end.y - measured.ribbon.endY * videoHeight) <= maxEndpointDistance,
+                      track.count >= measured.detectionCount else { continue }
+            }
+            if angle == .behindPitcher,
+               let arrivalFrame = frames.first(where: { $0.timestampMs == end.timestampMs }),
+               let foreground = arrivalFrame.exclusion?.foreground,
+               foreground.contains(CGPoint(x: end.x, y: end.y)) {
+                continue
+            }
+            let releasePoint = CGPoint(x: first.x, y: first.y)
+            let arms = frames.filter {
+                $0.timestampMs >= first.timestampMs - (angle == .behindCatcher ? 70 : 45) &&
+                    $0.timestampMs <= first.timestampMs + (angle == .behindCatcher ? 35 : 15)
+            }.flatMap { $0.exclusion?.releaseArms ?? [] }
+            if angle == .behindCatcher {
+                guard let releaseWrist,
+                      first.timestampMs >= release - 100,
+                      hypot(first.x - releaseWrist.x, first.y - releaseWrist.y) <= min(videoWidth, videoHeight) * 0.11
+                else { continue }
+            }
+            if (measured == nil || !arms.isEmpty) &&
+                !arms.contains(where: { $0.containsRelease(releasePoint, imageHeight: videoHeight) }) {
+                continue
+            }
+            guard checkedArrivals < 5 else { break }
+            checkedArrivals += 1
+            let arrival = CGPoint(x: end.x, y: end.y)
+            let arrivalFrames = frames.filter {
+                $0.timestampMs >= end.timestampMs - 145 && $0.timestampMs <= end.timestampMs + 30
+            }.sorted {
+                abs($0.timestampMs - (end.timestampMs - 35)) < abs($1.timestampMs - (end.timestampMs - 35))
+            }.prefix(6)
+            for frame in arrivalFrames {
+                if angle == .behindPitcher && frame.exclusion?.foreground?.contains(arrival) == true { continue }
+                guard let (image, bounds) = frame.catcherImage(around: angle == .behindCatcher ? nil : arrival, videoSize: videoSize),
+                      let glove = catcherPose.catcherGlove(in: image, videoBounds: bounds),
+                      glove.contains(arrival) else { continue }
+                let contact = TemporalBallTracker.bracketGloveContact(in: track, catchMs: end.timestampMs, glove: glove) ??
+                    TemporalBallTracker.clipAtGloveEntry(in: track, catchMs: end.timestampMs,
+                                                        frameTimesMs: frameTimesMs, glove: glove)
+                guard let refined = self.physics.finalizePitch(
+                    detections: contact ?? track, videoWidth: videoWidth, videoHeight: videoHeight, cameraAngle: angle,
+                    distanceMeters: distance, pitchNumber: pitchNumber, adjustForSparseDetections: false),
+                    refined.detectionCount >= (contact == nil ? (measured?.detectionCount ?? 8) : 8) else { continue }
+                return refined
+            }
+        }
+        return nil
+    }
+
+    // A sparse CoreML track only schedules verification. The camera PTS clock
+    // also drives the missing-ball interval, even when inference runs slowly.
+    private func flushInactiveTrack(at time: Double, size: CGSize) {
+        guard let last = activeTrack.last, time - last.timestampMs >= 200 else { return }
+        let track = activeTrack
+        activeTrack.removeAll()
+        DispatchQueue.main.async { self.liveDots = [] }
+        guard cameraAngle == .behindPitcher, track.count >= 4,
+              let hint = physics.finalizePitch(
+                detections: track, videoWidth: size.width, videoHeight: size.height,
+                cameraAngle: cameraAngle, distanceMeters: distanceMeters, pitchNumber: nextPitchNumber
+              ), hint.releaseTimestampMs > lastLivePitchReleaseMs + 600 else { return }
+        ballReleaseHint = hint
+    }
+
 }
 
 extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -663,71 +1106,121 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
-        guard let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard !liveSuspended, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let w = CVPixelBufferGetWidth(pb)
         let h = CVPixelBufferGetHeight(pb)
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let tsMs = CMTimeGetSeconds(pts) * 1000.0
+        let previewSize = CGSize(width: w, height: h)
+        if lastPreviewSize != previewSize {
+            lastPreviewSize = previewSize
+            DispatchQueue.main.async { self.videoSize = previewSize }
+        }
 
+        guard tsMs.isFinite else { return }
+        let angle = cameraAngle
+        if livePoseAngle != angle || liveDistance != distanceMeters {
+            livePoseAngle = angle
+            liveDistance = distanceMeters
+            resetCaptureWindow()
+        }
+        if let last = liveMotionFrames.last, tsMs < last.timestampMs || tsMs - last.timestampMs > 500 {
+            resetCaptureWindow()
+        }
         appendToWriter(sampleBuffer, width: w, height: h)
-        poseGate.process(pixelBuffer: pb, timestampMs: tsMs)
+        if tsMs - (liveMotionFrames.last?.timestampMs ?? -.infinity) >= (activeFps <= 40 ? 1 : 27),
+           let frame = TemporalBallTracker.Frame(pixelBuffer: pb, timestampMs: tsMs, exclusion: nil) {
+            if let last = liveMotionFrames.last, last.width != frame.width || last.height != frame.height {
+                resetCaptureWindow()
+            }
+            liveMotionFrames.append(frame)
+            liveMotionFrames.removeAll { tsMs - $0.timestampMs > 3300 }
+            if let calibration = flightCalibration {
+                scanCalibratedFlight(calibration, at: tsMs, size: previewSize)
+            } else {
+                flushInactiveTrack(at: tsMs, size: previewSize)
+                scanUnmeasuredRelease(at: tsMs, size: previewSize)
+            }
+        }
 
-        let mode = self.modelMode
-        let cands = detector.detectTopK(pixelBuffer: pb, timestampMs: tsMs, mode: mode)
-        updateLiveStaticBins(candidates: cands)
+        // Keep only one camera pixel buffer in inference. A slow prediction must
+        // not block recording or remove intermediate frames from the motion ring.
+        guard !inferencePending, flightCalibration?.angle != .behindCatcher else { return }
+        inferencePending = true
+        let token = calibrationToken
+        let gate = poseGate
+        let model = flightCalibration == nil && angle == .behindPitcher ? detector : nil
+        let mode = modelMode
+        let track = activeTrack
+        let bins = staticBallBins
+        inferenceQueue.async {
+            gate.process(pixelBuffer: pb, timestampMs: tsMs, distantPitcher: angle == .behindCatcher)
+            let exclusion = gate.temporalExclusion(atMs: tsMs)
+            let releases = gate.releases
+            let candidates = model?.detectTopK(pixelBuffer: pb, timestampMs: tsMs, mode: mode) ?? []
+            let ball = model.flatMap { model in
+                self.liveCandidate(in: pb, timestampMs: tsMs, candidates: candidates,
+                                   gate: gate, model: model, mode: mode, track: track, bins: bins)
+            }
+            self.videoQueue.async {
+                self.inferencePending = false
+                guard self.calibrationToken == token, !self.liveSuspended, self.session.isRunning else { return }
+                self.liveReleases = releases
+                for index in self.liveMotionFrames.indices.reversed() {
+                    let delta = self.liveMotionFrames[index].timestampMs - tsMs
+                    if delta < -17 { break }
+                    if delta <= 45 {
+                        self.liveMotionFrames[index].exclusion = exclusion
+                    }
+                }
+                if model != nil { self.updateLiveStaticBins(candidates: candidates) }
+                if let ball, self.modelMode == mode {
+                    self.appendLiveBall(ball, size: previewSize)
+                }
+            }
+        }
+    }
 
-        var det = selectBestDynamicCandidate(
-            candidates: cands,
-            staticCounts: binCounts,
-            track: activeTrack,
-            frameWidth: CGFloat(w),
-            primaryConf: mode.defaultConfidence
+    private func liveCandidate(
+        in buffer: CVPixelBuffer, timestampMs: Double, candidates: [BallDetectionSample],
+        gate: PitcherPoseGate, model: CoreMLBallDetector, mode: DetectorModelMode,
+        track: [BallDetectionSample], bins: Set<Int>
+    ) -> BallDetectionSample? {
+        let width = CGFloat(CVPixelBufferGetWidth(buffer))
+        var selected = selectBestDynamicCandidate(
+            candidates: candidates, staticBins: bins, track: track,
+            frameWidth: width, primaryConf: mode.defaultConfidence
         )
-        // 球飛向本壘縮小被全畫面漏抓時，自動以預測落點做 2.8x 局部放大追焦
-        if det == nil, activeTrack.count >= 2 {
-            let p1 = activeTrack[activeTrack.count - 2]
-            let p2 = activeTrack[activeTrack.count - 1]
-            let dtNow = tsMs - p2.timestampMs
-            let dtPrev = max(1.0, p2.timestampMs - p1.timestampMs)
-            if dtNow > 0 && dtNow <= PitchPhysicsEngine.maxSampleGapMs {
-                let predX = p2.x + ((p2.x - p1.x) / CGFloat(dtPrev)) * CGFloat(dtNow)
-                let predY = p2.y + ((p2.y - p1.y) / CGFloat(dtPrev)) * CGFloat(dtNow)
-                det = detector.detectInROI(
-                    pixelBuffer: pb,
-                    timestampMs: tsMs,
-                    mode: mode,
-                    predX: predX,
-                    predY: predY,
-                    radius: max(50.0, CGFloat(w) * 0.14)
+        if selected == nil, track.count >= 2 {
+            let p1 = track[track.count - 2]
+            let p2 = track[track.count - 1]
+            let gap = timestampMs - p2.timestampMs
+            if gap > 0 && gap <= PitchPhysicsEngine.maxSampleGapMs {
+                let ratio = CGFloat(gap / max(1, p2.timestampMs - p1.timestampMs))
+                selected = model.detectInROI(
+                    pixelBuffer: buffer, timestampMs: timestampMs, mode: mode,
+                    predX: p2.x + (p2.x - p1.x) * ratio,
+                    predY: p2.y + (p2.y - p1.y) * ratio,
+                    radius: max(50, width * 0.14)
                 )
             }
         }
-        guard let det else { return }
-        // 屏蔽前景投手白球褲反光誤判 & 手還沒投出去之前不開計
-        if poseGate.isInsidePitcherPants(
-            x: det.x,
-            y: det.y,
-            atMs: tsMs,
-            boxSize: max(det.width, det.height),
-            trackCount: activeTrack.count
-        ) { return }
-        if activeTrack.count < 2 && poseGate.isBallStillInHand(x: det.x, y: det.y, atMs: tsMs) {
-            return
-        }
+        guard let ball = selected, !bins.contains(Self.binKey(x: ball.x, y: ball.y)) else { return nil }
+        if gate.isInsidePitcherPants(x: ball.x, y: ball.y, atMs: timestampMs,
+                                    boxSize: max(ball.width, ball.height), trackCount: track.count) { return nil }
+        if track.count < 2 && gate.isBallStillInHand(x: ball.x, y: ball.y, atMs: timestampMs) { return nil }
+        return ball
+    }
 
-        if let prev = activeTrack.last {
-            let gap = det.timestampMs - prev.timestampMs
-            if gap <= 0 || gap > PitchPhysicsEngine.maxSampleGapMs || det.timestampMs - activeTrack[0].timestampMs > 1600 {
+    private func appendLiveBall(_ ball: BallDetectionSample, size: CGSize) {
+        if let previous = activeTrack.last {
+            let gap = ball.timestampMs - previous.timestampMs
+            if gap <= 0 || gap > PitchPhysicsEngine.maxSampleGapMs || ball.timestampMs - activeTrack[0].timestampMs > 1600 {
                 activeTrack.removeAll()
             }
         }
-        activeTrack.append(det)
-
-        let normDots = activeTrack.map { CGPoint(x: $0.x / CGFloat(w), y: $0.y / CGFloat(h)) }
-        DispatchQueue.main.async {
-            self.videoSize = CGSize(width: w, height: h)
-            self.liveDots = normDots
-        }
-        scheduleFlush(videoWidth: CGFloat(w), videoHeight: CGFloat(h))
+        activeTrack.append(ball)
+        let dots = activeTrack.map { CGPoint(x: $0.x / size.width, y: $0.y / size.height) }
+        DispatchQueue.main.async { self.liveDots = dots }
     }
 }

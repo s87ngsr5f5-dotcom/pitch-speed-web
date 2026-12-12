@@ -20,7 +20,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, asdict
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, asdict, replace
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -28,9 +32,10 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageDraw, ImageFont
+from checkpoint_flight import Checkpoint, measure_checkpoint_flight
 
 try:
-    from pitcher_pose_gate import PitcherPoseGate, ReleaseEvent
+    from pitcher_pose_gate import PitcherPoseGate, ReleaseEvent, near_pitcher_release, is_distant_pitcher_pose
 except ImportError:
     PitcherPoseGate = None  # type: ignore
     ReleaseEvent = None  # type: ignore
@@ -70,6 +75,7 @@ class Detection:
     width: float
     height: float
     confidence: float
+    flight_timestamp_offset_ms: Optional[float] = None
 
 
 @dataclass
@@ -82,11 +88,11 @@ class PitchResult:
     pitch_type: str
     vertical_break_cm: float
     horizontal_break_cm: float
-    total_spin_rpm: int
-    active_spin_rpm: int
-    efficiency_pct: int
-    spin_direction: str
-    gyro_degree: int
+    total_spin_rpm: Optional[int]
+    active_spin_rpm: Optional[int]
+    efficiency_pct: Optional[int]
+    spin_direction: Optional[str]
+    gyro_degree: Optional[int]
     is_strike: bool
     flight_time_ms: float
     detection_count: int
@@ -171,24 +177,52 @@ def clean_and_smooth_track(track: List[Detection], video_width: int) -> List[Det
     return cleaned if len(cleaned) >= 4 else track
 
 
+def is_persistent_background(observations: List[Tuple[float, float, float, float]]) -> bool:
+    """A stable light persists in both position and size; a shrinking ball can stay in one cell."""
+    if len(observations) < 6 or observations[-1][0] - observations[0][0] < 450:
+        return False
+    trim = len(observations) // 10
+
+    def bounds(column: int):
+        vals = sorted(sample[column] for sample in observations)
+        return vals[-1 - trim] - vals[trim], vals[len(vals) // 2]
+
+    x_spread, _ = bounds(1)
+    y_spread, _ = bounds(2)
+    size_spread, median_size = bounds(3)
+    return math.hypot(x_spread, y_spread) <= 4 and size_spread <= max(2, median_size * 0.24)
+
+
+def has_isolated_endpoint_jump(track: List[Detection], short_side: int) -> bool:
+    if len(track) < 8:
+        return False
+    steps = [math.hypot(b.x - a.x, b.y - a.y) for a, b in zip(track, track[1:])]
+    largest = max(steps)
+    if largest < short_side * 0.018 or largest not in (steps[0], steps[-1]):
+        return False
+    still = sum(step <= max(2.0, short_side * 0.004) for step in steps)
+    return still >= len(steps) - 2
+
+
 def estimate_pitch_segments(
     dets: List[Detection],
     w: int,
     h: int,
     distance_m: float = 18.44,
     extension_m: float = 1.75,
+    camera_angle: str = "behind_pitcher",
+    adjust_for_sparse_detections: bool = True,
 ) -> List[Tuple[List[Detection], float, float]]:
     """Mirror of TypeScript estimateAutomaticPitchFlight (finalized segment-aware)."""
     if len(dets) < 6:
         return []
-    # Drop static repeating background false positives (same pixel cluster within +-2.5px for >= 6 frames)
-    filtered: List[Detection] = []
-    for d in dets:
-        near = sum(1 for o in dets if abs(o.x - d.x) <= 2.5 and abs(o.y - d.y) <= 2.5)
-        if near >= 6:
-            continue
-        filtered.append(d)
-    dets = filtered
+    # Keep size-changing observations near the optical axis, even across consecutive detections.
+    dets = [
+        d for d in dets if not is_persistent_background([
+            (o.timestamp_ms, o.x, o.y, max(o.width, o.height))
+            for o in dets if abs(o.x - d.x) <= 2.5 and abs(o.y - d.y) <= 2.5
+        ])
+    ]
     if len(dets) < 6:
         return []
 
@@ -246,23 +280,30 @@ def estimate_pitch_segments(
                 eff_span = max(span, arc_span)
                 has_end_stop = e < seg_end or size_ratio >= 1.30 or (span >= 0.14 and (e - s) >= 7)
                 is_depth = size_ratio >= 1.30 and eff_span >= 0.014
+                is_approaching = camera_angle != "behind_catcher" or np.mean(late_szs) >= np.mean(early_szs) * 1.12
                 is_oblique = span >= 0.14 and (size_ratio >= 1.12 or (e - s) >= 7)
-                rel_pad = 33.37 if (s == seg_start and steps[s][2] > 45) else 0.0
-                cat_pad = 33.37 if (e == seg_end and steps[e - 1][2] > 45 and size_ratio >= 1.50) else 0.0
+                rel_pad = 33.37 if adjust_for_sparse_detections and s == seg_start and steps[s][2] > 45 else 0.0
+                cat_pad = 33.37 if adjust_for_sparse_detections and e == seg_end and steps[e - 1][2] > 45 and size_ratio >= 1.50 else 0.0
                 # 亞幀進手套端點修正：若最後一步位移明顯小於前一步，扣除球已停在捕手手套內的死時間
                 sub_catch_trim = 0.0
                 if e - s >= 3:
                     d_last_step = math.hypot(dets[e].x - dets[e - 1].x, dets[e].y - dets[e - 1].y)
                     d_prev_step = math.hypot(dets[e - 1].x - dets[e - 2].x, dets[e - 1].y - dets[e - 2].y)
                     dt_last = dets[e].timestamp_ms - dets[e - 1].timestamp_ms
-                    if d_prev_step > 1.0 and d_last_step < d_prev_step * 0.85 and 0 < dt_last <= 50.0:
-                        sub_catch_trim = dt_last * max(0.0, 1.0 - d_last_step / d_prev_step) * 0.65
+                    dt_prev = dets[e - 1].timestamp_ms - dets[e - 2].timestamp_ms
+                    if d_prev_step > 1.0 and dt_prev > 0 and 0 < dt_last <= 50.0:
+                        speed_ratio = (d_last_step / dt_last) / (d_prev_step / dt_prev)
+                        if speed_ratio < 0.85:
+                            sub_catch_trim = dt_last * (1.0 - speed_ratio) * 0.65
                 flight_ms = d_last.timestamp_ms - d_first.timestamp_ms - rel_pad - cat_pad - sub_catch_trim
                 if 320.0 <= flight_ms <= 920.0:
                     spd = (flight_dist * 3600.0) / flight_ms / 0.955
                     seg_dets = dets[s : e + 1]
                     mean_conf = sum(d.confidence for d in seg_dets) / max(1, len(seg_dets))
-                    if (is_depth or is_oblique) and has_end_stop and mean_conf >= 0.24 and 45.0 <= spd <= 165.0:
+                    if (is_approaching and (is_depth or is_oblique) and has_end_stop and mean_conf >= 0.24
+                            and 45.0 <= spd <= 165.0 and not has_isolated_endpoint_jump(seg_dets, min(w, h))):
+                        seg_dets[0] = replace(d_first, flight_timestamp_offset_ms=rel_pad)
+                        seg_dets[-1] = replace(d_last, flight_timestamp_offset_ms=-cat_pad - sub_catch_trim)
                         found.append((seg_dets, round(flight_ms, 1), round(spd, 1)))
         seg_start = i + 1
     return found
@@ -286,14 +327,10 @@ def classify_pitch_type(speed_kmh: float, hb_cm: float, vb_cm: float) -> str:
 
 
 def spin_axis_to_clock(deg: float) -> str:
-    norm = deg % 360.0
-    total_mins = int(round((norm / 360.0) * 720.0)) % 720
-    hh = total_mins // 60
-    mm = (total_mins % 60 // 15) * 15
-    if hh == 0:
-        hh = 12
-    return f"{hh}:{mm:02d}"
-
+    minutes = math.floor((deg % 360.0) * 2 + 0.5)
+    quarter_hours = math.floor(minutes / 15 + 0.5) % 48
+    hours, minutes = divmod(quarter_hours * 15, 60)
+    return f"{hours or 12:02d}:{minutes:02d}"
 
 def compute_metrics(
     raw_track: List[Detection],
@@ -311,6 +348,7 @@ def compute_metrics(
     chord_len2 = chord_dx * chord_dx + chord_dy * chord_dy
     mid_x = track[len(track) // 2].x
     mid_y = track[len(track) // 2].y
+    mid_ts = track[len(track) // 2].timestamp_ms
     if chord_len2 >= 16.0:
         projs = [((p.x - first.x) * chord_dx + (p.y - first.y) * chord_dy) / chord_len2 for p in track]
         found_interp = False
@@ -319,11 +357,13 @@ def compute_metrics(
                 alpha = max(0.0, min(1.0, (0.5 - projs[i]) / max(1e-6, projs[i + 1] - projs[i])))
                 mid_x = track[i].x + (track[i + 1].x - track[i].x) * alpha
                 mid_y = track[i].y + (track[i + 1].y - track[i].y) * alpha
+                mid_ts = track[i].timestamp_ms + (track[i + 1].timestamp_ms - track[i].timestamp_ms) * alpha
                 found_interp = True
                 break
         if not found_interp:
             best_i = min(range(len(projs)), key=lambda idx: abs(projs[idx] - 0.5))
             mid_x, mid_y = track[best_i].x, track[best_i].y
+            mid_ts = track[best_i].timestamp_ms
 
     sx, sy = first.x / w, first.y / h
     ex, ey = last.x / w, last.y / h
@@ -336,10 +376,18 @@ def compute_metrics(
     px_to_cm = 86.0 / max(110.0, w * 0.2)
     sign_x = -1.0 if behind_pitcher else 1.0
     raw_hb = (mid_x - line_mid_x) * px_to_cm * sign_x * 1.8
-    flight_sec = flight_ms / 1000.0
+    start_offset = raw_track[0].flight_timestamp_offset_ms
+    end_offset = raw_track[-1].flight_timestamp_offset_ms
+    flight_start_ms = raw_track[0].timestamp_ms + (start_offset or 0.0)
+    flight_end_ms = raw_track[-1].timestamp_ms + (end_offset or 0.0)
+    clock_duration_ms = flight_end_ms - flight_start_ms
+    flight_sec = (clock_duration_ms if start_offset is not None and end_offset is not None else flight_ms) / 1000.0
     gravity_sag_cm = 0.125 * 981.0 * flight_sec * flight_sec
     observed_arc_cm = (line_mid_y - mid_y) * px_to_cm * 1.6
-    raw_vb = (gravity_sag_cm - observed_arc_cm) * 1.35 + 18.0
+    t = max(0.0, min(1.0, (mid_ts - flight_start_ms) / max(1.0, clock_duration_ms)))
+    gravity_at_midpoint = gravity_sag_cm * 4 * t * (1 - t)
+    raw_vb = (gravity_at_midpoint - observed_arc_cm) * 1.35 + 18.0
+    is_lob = speed_kmh < 112 and flight_sec >= 0.57 and observed_arc_cm >= max(12, gravity_at_midpoint * 0.75)
 
     hb_cm = round(max(-58.0, min(58.0, raw_hb)), 1)
     vb_cm = round(max(-58.0, min(68.0, raw_vb)), 1)
@@ -347,26 +395,28 @@ def compute_metrics(
     plate_y = round(max(25.0, min(130.0, 76.0 - (ey - 0.50) * 120.0)), 1)
     is_strike = abs(plate_x) <= 21.6 and abs(plate_y - 76.0) <= 30.0
 
+    pitch_type = "高拋球" if is_lob else classify_pitch_type(speed_kmh, hb_cm, vb_cm)
+    efficiency_by_pitch = {"四縫線快速球": 94, "伸卡球": 89, "變速球": 86, "曲球": 79}
+    eff_pct = efficiency_by_pitch.get(pitch_type, 58)
     total_break = math.hypot(hb_cm, vb_cm)
-    active_spin = int(max(900, min(3100, round(620 + total_break * 32.0 + speed_kmh * 4.2))))
-    eff_pct = int(max(32, min(98, round(54 + min(42, total_break * 0.85)))))
-    total_spin = int(round(active_spin / (eff_pct / 100.0)))
-    gyro_deg = int(round(math.degrees(math.acos(max(-1.0, min(1.0, eff_pct / 100.0))))))
-    axis_deg = (math.degrees(math.atan2(hb_cm, vb_cm)) + 360.0) % 360.0
-    spin_clock = spin_axis_to_clock(axis_deg)
+    est_active_spin = math.floor(max(950, min(2750, total_break * 36 + speed_kmh * 5.2)) + 0.5)
+    total_spin = math.floor(max(1450, min(3150, est_active_spin / (eff_pct / 100))) + 0.5)
+    active_spin = math.floor(total_spin * (eff_pct / 100) + 0.5)
+    gyro_deg = math.floor(math.degrees(math.acos(eff_pct / 100)) + 0.5)
+    axis_deg = math.floor(math.degrees(math.atan2(vb_cm, hb_cm)) + 0.5)
+    spin_clock = spin_axis_to_clock(90 - axis_deg)
     plate_speed = round(speed_kmh * 0.916, 1)
-    pitch_type = classify_pitch_type(speed_kmh, hb_cm, vb_cm)
 
     return {
         "track": track,
         "plate_speed_kmh": plate_speed,
         "vertical_break_cm": vb_cm,
         "horizontal_break_cm": hb_cm,
-        "total_spin_rpm": total_spin,
-        "active_spin_rpm": active_spin,
-        "efficiency_pct": eff_pct,
-        "spin_direction": spin_clock,
-        "gyro_degree": gyro_deg,
+        "total_spin_rpm": None if is_lob else total_spin,
+        "active_spin_rpm": None if is_lob else active_spin,
+        "efficiency_pct": None if is_lob else eff_pct,
+        "spin_direction": None if is_lob else spin_clock,
+        "gyro_degree": None if is_lob else gyro_deg,
         "is_strike": is_strike,
         "pitch_type": pitch_type,
         "ribbon_start": (sx, sy),
@@ -523,11 +573,11 @@ def render_hud_card(w: int, h: int, res: PitchResult) -> Image.Image:
         ("進壘速度", f"{res.plate_speed_kmh:.1f} km/h"),
         ("垂直變化", f"{res.vertical_break_cm:+.1f} cm"),
         ("水平變化", f"{res.horizontal_break_cm:+.1f} cm"),
-        ("總轉速", f"{res.total_spin_rpm} rpm"),
-        ("有效轉速", f"{res.active_spin_rpm} rpm"),
-        ("旋轉效率", f"{res.efficiency_pct}%"),
-        ("旋轉方向", f"{res.spin_direction}"),
-        ("陀螺角度", f"{res.gyro_degree}°"),
+        ("總轉速", f"{res.total_spin_rpm} rpm" if res.total_spin_rpm is not None else "未測得"),
+        ("有效轉速", f"{res.active_spin_rpm} rpm" if res.active_spin_rpm is not None else "未測得"),
+        ("旋轉效率", f"{res.efficiency_pct}%" if res.efficiency_pct is not None else "未測得"),
+        ("旋轉方向", f"{res.spin_direction}" if res.spin_direction is not None else "未測得"),
+        ("陀螺角度", f"{res.gyro_degree}°" if res.gyro_degree is not None else "未測得"),
     ]
     col_w = (card_w - pad_x * 2) / 4.0
     row_h = int(52 * scale)
@@ -623,20 +673,90 @@ def scan_video(
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    # Keep the established full-clip analysis for the ordinary single-pitch workflow.
+    # Read long clips in bounded overlapping windows so memory is independent of video duration.
+    window_size = max(1, round(fps * 12))
+    overlap = max(1, round(fps * 1.5))
     frames = []
-    while True:
-        ok, fr = cap.read()
-        if not ok:
-            break
-        frames.append(fr)
-    cap.release()
+    frame_times_ms = []
+    previous_time_ms = None
+    found = []
+    labels = set()
+    origin = 0
+    try:
+        while True:
+            ret, frame = cap.read()
+            if ret:
+                pts_ms = cap.get(cv2.CAP_PROP_POS_MSEC)
+                if not math.isfinite(pts_ms) or pts_ms < 0 or (previous_time_ms is not None and pts_ms <= previous_time_ms):
+                    pts_ms = 0.0 if previous_time_ms is None else previous_time_ms + 1000.0 / fps
+                previous_time_ms = pts_ms
+                frames.append(frame)
+                frame_times_ms.append(pts_ms)
+            if len(frames) < window_size and ret:
+                continue
+            if frames:
+                offset_ms = frame_times_ms[0]
+                window_times_ms = [ts - offset_ms for ts in frame_times_ms]
+                pitches, _, _, _, label = _scan_frames(
+                    frames, fps, w, h, det_320, det_640, distance_m, camera_angle, prefer_640,
+                    pose_gate, window_times_ms,
+                )
+                for detections, flight_ms, speed in pitches:
+                    if origin or offset_ms:
+                        detections = [
+                            replace(d, frame_idx=d.frame_idx + origin, timestamp_ms=d.timestamp_ms + offset_ms)
+                            for d in detections
+                        ]
+                    duplicate = next((i for i, (old, _, _) in enumerate(found)
+                                      if abs(detections[-1].timestamp_ms - old[-1].timestamp_ms) < 1050
+                                      or abs(detections[0].timestamp_ms - old[0].timestamp_ms) < 1050), None)
+                    if duplicate is not None:
+                        if len(detections) > len(found[duplicate][0]):
+                            found[duplicate] = (detections, flight_ms, speed)
+                        continue
+                    found.append((detections, flight_ms, speed))
+                    labels.add(label)
+            if not ret:
+                break
+            origin += len(frames) - overlap
+            frames = frames[-overlap:]
+            frame_times_ms = frame_times_ms[-overlap:]
+    finally:
+        cap.release()
+    found.sort(key=lambda item: item[0][-1].timestamp_ms)
+    return found, fps, w, h, " / ".join(sorted(labels)) or "none"
 
+
+def _distant_pitcher_pose(frame, pose_gate, mound_columns):
+    h, w = frame.shape[:2]
+    top, bottom = round(h * 0.12), round(h * 0.55)
+    mound_width = max(1, round(w * 0.268))
+    for column, left_fraction in enumerate(mound_columns):
+        left = round(w * left_fraction)
+        candidate = pose_gate.infer_keypoints(frame[top:bottom, left:left + mound_width])
+        if is_distant_pitcher_pose(candidate, h):
+            mound_columns.insert(0, mound_columns.pop(column))
+            return candidate + np.array([left, top, 0], dtype=np.float32)
+    points = pose_gate.infer_keypoints(frame, distant_pitcher=True)
+    return points if is_distant_pitcher_pose(points, h) else None
+
+
+def _scan_frames(
+    frames: List[np.ndarray], fps: float, w: int, h: int,
+    det_320: Optional[OnnxBallDetector], det_640: Optional[OnnxBallDetector],
+    distance_m: float, camera_angle: str, prefer_640: bool, pose_gate: Optional["PitcherPoseGate"],
+    window_times_ms: List[float], *, pose_scan=None, pose_stride: int = 1, require_catcher: bool = False,
+    quick_scan: bool = False,
+) -> Tuple[List[Tuple[List[Detection], float, float]], float, int, int, str]:
     allowed_frames: Optional[set[int]] = None
     pose_states = None
     release_events = None
     # 捕手後方視角前景為捕手／主審而非投手，不套用前景投手動作閘門
     if pose_gate is not None and frames and camera_angle == "behind_pitcher":
-        pose_states, release_events = pose_gate.analyze_frames(frames, fps, stride=1)
+        pose_states, release_events = pose_scan if pose_scan is not None else pose_gate.analyze_frames(
+            frames, fps, stride=pose_stride, frame_times_ms=window_times_ms,
+        )
         rejected = getattr(pose_gate, "rejected_no_windup", [])
         if rejected:
             print(f"  [投手動作閘門] 排除無準備動作的假出手: {', '.join(f'f{r}' for r in sorted(rejected))}", flush=True)
@@ -660,6 +780,154 @@ def scan_video(
             ev_summary = ", ".join(f"f{e.release_frame}({e.throwing_hand}HP)" for e in strong)
             print(f"  [投手動作閘門] 鎖定出手窗口: {ev_summary}（以棒球模型和軌跡條件確認）", flush=True)
 
+    catcher_keypoints = {}
+    if camera_angle == "behind_catcher" and pose_gate is not None:
+        if pose_scan is None:
+            mound_columns = [0.37, 0.57, 0.17]
+            sampled = {index: _distant_pitcher_pose(frames[index], pose_gate, mound_columns)
+                       for index in range(0, len(frames), pose_stride)}
+            pose_scan = pose_gate.analyze_keypoints(
+                [sampled[index - index % pose_stride] for index in range(len(frames))], fps, w, h,
+                frame_times_ms=window_times_ms,
+            )
+        pose_states, release_events = pose_scan
+        if not release_events:
+            return [], fps, w, h, "none"
+
+    def reaches_catcher(
+        frame_index: int, x: float, y: float, wrist_radius: float = 0.55, *, crop_background: bool = False
+    ) -> bool:
+        if pose_gate is None:
+            return False
+        arrival_ms = window_times_ms[frame_index]
+        start = bisect_left(window_times_ms, arrival_ms - 145)
+        stop = bisect_right(window_times_ms, arrival_ms + 30)
+        # The glove may already have folded away by the last tracked blob.
+        nearby = sorted(range(start, stop), key=lambda index: abs(window_times_ms[index] - (arrival_ms - 35)))
+        crop_side = max(1, round(min(w, h) * 0.24))
+        crop_x = max(0, min(w - crop_side, round(x - crop_side / 2)))
+        crop_y = max(0, min(h - crop_side, round(y - crop_side / 2)))
+        cropped = (require_catcher or crop_background) and camera_angle == "behind_pitcher"
+        for index in nearby[:6]:
+            if cropped and pose_states is not None:
+                foreground = pose_states[index].keypoints
+                if foreground is not None:
+                    visible = foreground[foreground[:, 2] >= 0.25, :2]
+                    if len(visible) >= 4:
+                        low = np.min(visible, axis=0)
+                        high = np.max(visible, axis=0)
+                        padding = float(np.max(high - low)) * 0.13
+                        if low[0] - padding <= x <= high[0] + padding and low[1] - padding <= y <= high[1] + padding:
+                            continue
+            key = (index, crop_x, crop_y) if cropped else index
+            if key not in catcher_keypoints:
+                frame = frames[index]
+                if cropped:
+                    frame = frame[crop_y:crop_y + crop_side, crop_x:crop_x + crop_side]
+                catcher_keypoints[key] = pose_gate.infer_keypoints(frame)
+            points = catcher_keypoints[key]
+            if points is None:
+                continue
+            shoulder = next((points[i, :2] for i in (5, 6) if points[i, 2] >= 0.25), None)
+            hip = next((points[i, :2] for i in (11, 12) if points[i, 2] >= 0.25), None)
+            if shoulder is None or hip is None:
+                continue
+            torso = math.hypot(*(shoulder - hip))
+            point_x = x - crop_x if cropped else x
+            point_y = y - crop_y if cropped else y
+            if torso >= (crop_side if cropped else h) * 0.055 and any(
+                points[i, 2] >= 0.25 and math.hypot(points[i, 0] - point_x, points[i, 1] - point_y) <= torso * wrist_radius
+                for i in (9, 10)
+            ):
+                return True
+        return False
+
+    def reject_unverified_endpoint(segment: Tuple[List[Detection], float, float]) -> bool:
+        end = segment[0][-1]
+        if camera_angle == "behind_catcher" and pose_gate is not None:
+            start = segment[0][0]
+            has_release = any(
+                -100 <= start.timestamp_ms - event.release_ms <= 150
+                and math.hypot(start.x - event.wrist_xy[0], start.y - event.wrist_xy[1]) <= min(w, h) * 0.11
+                for event in release_events or []
+            )
+            if not has_release or pose_states is None:
+                return True
+            before = bisect_left(window_times_ms, start.timestamp_ms - 70)
+            after = bisect_right(window_times_ms, start.timestamp_ms + 35)
+            if not any(near_pitcher_release(pose_states[i].keypoints, start.x, start.y, h)
+                       for i in range(before, after)):
+                return True
+            return not reaches_catcher(end.frame_idx, end.x, end.y)
+        if require_catcher and not reaches_catcher(end.frame_idx, end.x, end.y):
+            return True
+        if pose_states is None or end.frame_idx >= len(pose_states):
+            return False
+        kp = pose_states[end.frame_idx].keypoints
+        if kp is None:
+            return False
+
+        def joint(i):
+            return kp[i, :2] if kp[i, 2] >= 0.25 else None
+
+        shoulder = joint(5) if joint(5) is not None else joint(6)
+        hip = joint(11) if joint(11) is not None else joint(12)
+        if shoulder is None or hip is None:
+            return False
+        torso = math.hypot(*(shoulder - hip))
+        if torso < h * 0.055:
+            return False
+        point = np.array((end.x, end.y))
+        for i in (0, 3, 4):
+            head = joint(i)
+            if head is not None and math.hypot(*(point - head)) <= torso * 0.24:
+                return True
+        for a, b in ((5, 11), (6, 12), (11, 13), (12, 14), (13, 15), (14, 16), (15, 15), (16, 16)):
+            p0, p1 = joint(a), joint(b)
+            if p0 is None or p1 is None:
+                continue
+            vector = p1 - p0
+            fraction = max(0.0, min(1.0, float((point - p0) @ vector) / max(1.0, float(vector @ vector))))
+            if math.hypot(*(point - (p0 + vector * fraction))) <= torso * 0.19:
+                return True
+        return False
+
+    def trim_glove_follow_through(segment: Tuple[List[Detection], float, float]):
+        track, _, _ = segment
+        if not require_catcher or len(track) < 9:
+            return segment
+
+        def direction(a: Detection, b: Detection, c: Detection) -> float:
+            dx, dy = b.x - a.x, b.y - a.y
+            nx, ny = c.x - b.x, c.y - b.y
+            length = math.hypot(dx, dy) * math.hypot(nx, ny)
+            return (dx * nx + dy * ny) / length if length >= 1 else 1.0
+
+        for i in range(7, len(track) - 1):
+            point, next_point = track[i:i + 2]
+            previous = track[i - 1]
+            end = track[-1]
+            gap = next_point.timestamp_ms - point.timestamp_ms
+            prior_ms = point.timestamp_ms - previous.timestamp_ms
+            if (track[-1].timestamp_ms - point.timestamp_ms > 100
+                    or not 0 < gap <= 85 or prior_ms <= 0
+                    or point.timestamp_ms - track[i - 2].timestamp_ms > 105
+                    or math.hypot(end.x - point.x, end.y - point.y) > 2.5 * max(point.width, point.height)):
+                continue
+            incoming_speed = math.hypot(point.x - previous.x, point.y - previous.y) / prior_ms
+            next_speed = math.hypot(next_point.x - point.x, next_point.y - point.y) / gap
+            turned = gap <= 50 and direction(previous, point, next_point) < 0.80
+            slowed_across_missing_sample = gap >= 1.65 * prior_ms and next_speed < incoming_speed * 0.68
+            if (direction(track[i - 2], previous, point) >= 0.90 and (turned or slowed_across_missing_sample)
+                    and reaches_catcher(next_point.frame_idx, next_point.x, next_point.y, 0.85)):
+                refined = estimate_pitch_segments(
+                    track[:i + 1], w, h, distance_m=distance_m, camera_angle=camera_angle,
+                    adjust_for_sparse_detections=False,
+                )
+                if refined:
+                    return refined[0]
+        return segment
+
     order = []
     if prefer_640 and det_640 is not None:
         order.append(("YOLO11s@640", det_640, 0.30))
@@ -681,14 +949,15 @@ def scan_video(
             for idx, fr in enumerate(frames)
         ]
         # Build spatial grid to suppress static repeating background false positives (>= 6 frames in same 14px bin)
-        grid_counts: dict[Tuple[int, int], int] = {}
-        for cands in per_frame_cands:
+        observations: dict[Tuple[int, int], List[Tuple[float, float, float, float]]] = {}
+        for index, candidates in enumerate(per_frame_cands):
             seen_bins = set()
-            for cx, cy, *_ in cands:
-                b = (int(cx // 14), int(cy // 14))
-                if b not in seen_bins:
-                    seen_bins.add(b)
-                    grid_counts[b] = grid_counts.get(b, 0) + 1
+            for cx, cy, bw, bh, _ in candidates:
+                key = (int(cx // 14), int(cy // 14))
+                if key not in seen_bins:
+                    seen_bins.add(key)
+                    observations.setdefault(key, []).append((window_times_ms[index], cx, cy, max(bw, bh)))
+        static_bins = {key for key, samples in observations.items() if is_persistent_background(samples)}
 
         dets: List[Detection] = []
         for idx, cands in enumerate(per_frame_cands):
@@ -702,7 +971,7 @@ def scan_video(
                     0 <= x < w and h * 0.08 <= y <= h * 0.78
                     and 0 < bw <= w * 0.14 and 0 < bh <= h * 0.10
                     and max(bw, bh) <= 2.4 * min(bw, bh)
-                    and grid_counts.get((int(x // 14), int(y // 14)), 0) < 6
+                    and (int(x // 14), int(y // 14)) not in static_bins
                     and not (
                         PitcherPoseGate is not None
                         and PitcherPoseGate.is_inside_pitcher_pants(st, x, y, max(bw, bh), len(dets))
@@ -712,7 +981,7 @@ def scan_video(
             dyn = [candidate for candidate in cands if plausible_ball(candidate)]
             if not dyn:
                 continue
-            ts = round(idx * 1000.0 / fps, 2)
+            ts = round(window_times_ms[idx], 2)
             chosen = None
             in_flight = (
                 len(dets) >= 2
@@ -763,43 +1032,369 @@ def scan_video(
                         x=cx, y=cy, width=bw, height=bh, confidence=sc,
                     )
                 )
-        segs = estimate_pitch_segments(dets, w, h, distance_m=distance_m)
+        segs = [segment for segment in estimate_pitch_segments(dets, w, h, distance_m=distance_m, camera_angle=camera_angle)
+                if not reject_unverified_endpoint(segment)]
         if segs:
             return segs, fps, w, h, label
 
     # Fallback 3: Pose-Gated 3-Frame Temporal-Difference Ballistic Tracker
     # Recovers tiny 3-10px flying baseballs in unseen outdoor stadiums & portrait phone videos.
     if extract_temporal_ball_tracks is not None and frames:
-        t_tracks = extract_temporal_ball_tracks(
-            frames, fps, pose_states=pose_states, release_events=release_events, allowed_frames=allowed_frames
-        )
-        t_segs: List[Tuple[List[Detection], float, float]] = []
-        for tr in t_tracks:
-            t_dets = [
-                Detection(
-                    frame_idx=d.frame_idx,
-                    timestamp_ms=d.timestamp_ms,
-                    x=d.x, y=d.y, width=d.width, height=d.height, confidence=d.confidence,
+        search_modes = [(False, None)] if quick_scan else [(False, None), (True, None)]
+        if not quick_scan and camera_angle == "behind_pitcher" and release_events:
+            search_modes.extend((False, (x, min(x + 0.22, 0.98))) for x in (0.02, 0.2, 0.38, 0.56, 0.78))
+        for soft_pose, corridor in search_modes:
+            if soft_pose and not release_events:
+                continue
+            t_tracks = extract_temporal_ball_tracks(
+                frames, fps, pose_states=pose_states if corridor is None else None,
+                release_events=None if soft_pose else release_events,
+                allowed_frames=None if soft_pose else allowed_frames,
+                camera_angle=camera_angle,
+                reception_check=reaches_catcher if camera_angle == "behind_catcher" and pose_gate is not None else None,
+                horizontal_bounds=corridor,
+                difference_interval_ms=66.7 if corridor is not None else 31.25,
+                frame_timestamps_ms=window_times_ms,
+            )
+            t_segs: List[Tuple[List[Detection], float, float]] = []
+            for tr in t_tracks:
+                if soft_pose and len(tr) < 8:
+                    continue
+                t_dets = [
+                    Detection(
+                        frame_idx=d.frame_idx,
+                        timestamp_ms=d.timestamp_ms,
+                        x=d.x, y=d.y, width=d.width, height=d.height, confidence=d.confidence,
+                    )
+                    for d in tr
+                ]
+                # 3-frame temporal diff first separates ~0.5 frame after fingertip release and loses ~0.5 frame before mitt closure
+                if len(t_dets) >= 6:
+                    raw_span = t_dets[-1].timestamp_ms - t_dets[0].timestamp_ms
+                    if 300.0 <= raw_span < 395.0:
+                        t_dets[0] = Detection(
+                            t_dets[0].frame_idx, t_dets[0].timestamp_ms - 16.7,
+                            t_dets[0].x, t_dets[0].y, t_dets[0].width, t_dets[0].height, t_dets[0].confidence,
+                        )
+                        t_dets[-1] = Detection(
+                            t_dets[-1].frame_idx, t_dets[-1].timestamp_ms + 16.7,
+                            t_dets[-1].x, t_dets[-1].y, t_dets[-1].width, t_dets[-1].height, t_dets[-1].confidence,
+                        )
+                temporal_segments = estimate_pitch_segments(
+                    t_dets, w, h, distance_m=distance_m, camera_angle=camera_angle, adjust_for_sparse_detections=False,
                 )
-                for d in tr
-            ]
-            # 3-frame temporal diff first separates ~0.5 frame after fingertip release and loses ~0.5 frame before mitt closure
-            if len(t_dets) >= 6:
-                raw_span = t_dets[-1].timestamp_ms - t_dets[0].timestamp_ms
-                if 300.0 <= raw_span < 395.0:
-                    t_dets[0] = Detection(
-                        t_dets[0].frame_idx, t_dets[0].timestamp_ms - 16.7,
-                        t_dets[0].x, t_dets[0].y, t_dets[0].width, t_dets[0].height, t_dets[0].confidence,
-                    )
-                    t_dets[-1] = Detection(
-                        t_dets[-1].frame_idx, t_dets[-1].timestamp_ms + 16.7,
-                        t_dets[-1].x, t_dets[-1].y, t_dets[-1].width, t_dets[-1].height, t_dets[-1].confidence,
-                    )
-            t_segs.extend(estimate_pitch_segments(t_dets, w, h, distance_m=distance_m))
-        if t_segs:
-            return t_segs, fps, w, h, "TemporalBallistic"
+                for segment in temporal_segments:
+                    candidate = trim_glove_follow_through(segment)
+                    if reject_unverified_endpoint(candidate):
+                        continue
+                    end = candidate[0][-1]
+                    if (camera_angle == "behind_pitcher" and not require_catcher and pose_gate is not None
+                            and not reaches_catcher(end.frame_idx, end.x, end.y, crop_background=True)):
+                        continue
+                    t_segs.append(candidate)
+            if soft_pose:
+                # A relaxed scan can recover a late pose peak but cannot invent extra pitches.
+                unique = {}
+                for segment in t_segs:
+                    start_ms = segment[0][0].timestamp_ms
+                    nearest = min(release_events, key=lambda event: abs(event.release_ms - start_ms))
+                    error_ms = abs(nearest.release_ms - start_ms)
+                    if error_ms <= 250 and (
+                        nearest.release_frame not in unique or error_ms < unique[nearest.release_frame][0]
+                    ):
+                        unique[nearest.release_frame] = (error_ms, segment)
+                t_segs = [unique[frame][1] for frame in sorted(unique)]
+            if t_segs:
+                return t_segs, fps, w, h, "TemporalBallistic"
 
     return [], fps, w, h, "none"
+
+
+@dataclass(frozen=True)
+class LiveCameraFrame:
+    index: int
+    timestamp_ms: float
+    image: np.ndarray
+
+
+class LiveCameraAnalyzer:
+    """Validate a catch promptly, then refine it once the full window is available."""
+
+    def __init__(self, pose_gate: "PitcherPoseGate", distance_m: float, camera_angle: str):
+        self.pose_gate = pose_gate
+        self.distance_m = distance_m
+        self.camera_angle = camera_angle
+        self.cached_poses: dict[int, Optional[np.ndarray]] = {}
+        self.mound_columns = [0.37, 0.57, 0.17]
+        self.last_catch_ms = -math.inf
+        self.last_quick_release_ms = -math.inf
+        self.last_full_release_ms = -math.inf
+        self.last_unguided_ms = -math.inf
+        self.preview = None
+
+    def _poses(self, window: List[LiveCameraFrame], fps: float):
+        h, w = window[0].image.shape[:2]
+        stride = max(1, round(fps / 10))
+        previous = None
+        poses = []
+        for frame in window:
+            if frame.index % stride == 0:
+                if frame.index not in self.cached_poses:
+                    if self.camera_angle == "behind_catcher":
+                        points = _distant_pitcher_pose(frame.image, self.pose_gate, self.mound_columns)
+                    else:
+                        points = self.pose_gate.infer_keypoints(frame.image)
+                    self.cached_poses[frame.index] = points
+                previous = self.cached_poses[frame.index]
+            poses.append(previous)
+        times = [frame.timestamp_ms - window[0].timestamp_ms for frame in window]
+        return self.pose_gate.analyze_keypoints(poses, fps, w, h, frame_times_ms=times)
+
+    def _scan(self, window: List[LiveCameraFrame], fps: float, verify: bool, *, quick=False):
+        frames = [frame.image for frame in window]
+        origin = window[0].timestamp_ms
+        times = [frame.timestamp_ms - origin for frame in window]
+        h, w = frames[0].shape[:2]
+        pose_scan = self._poses(window, fps)
+        results, _, _, _, _ = _scan_frames(
+            frames, fps, w, h, None, None, self.distance_m, self.camera_angle, False,
+            self.pose_gate, times, pose_scan=pose_scan, require_catcher=verify, quick_scan=quick,
+        )
+        return [
+            ([replace(point, frame_idx=window[point.frame_idx].index,
+                       timestamp_ms=point.timestamp_ms + origin) for point in track], flight_ms, speed)
+            for track, flight_ms, speed in results
+        ]
+
+    def analyze(self, window: List[LiveCameraFrame]):
+        if len(window) < 7:
+            return []
+        times = [frame.timestamp_ms for frame in window]
+        span_ms = times[-1] - times[0]
+        if span_ms <= 0:
+            return []
+        fps = (len(window) - 1) * 1000 / span_ms
+        self.cached_poses = {index: pose for index, pose in self.cached_poses.items() if index >= window[0].index}
+        states, events = self._poses(window, fps)
+        now = times[-1]
+        releases = [times[0] + event.release_ms for event in events]
+        if self.preview is not None:
+            preview_start = self.preview[0][0].timestamp_ms
+            releases = [preview_start] + [t for t in releases if abs(t - preview_start) > 400]
+
+        results = []
+        for release in releases:
+            if release <= self.last_full_release_ms + 400 or release < self.last_catch_ms + 150:
+                continue
+            age = now - release
+            quick = age < 1500
+            if quick and (age < 640 or release <= self.last_quick_release_ms + 400):
+                continue
+            if quick:
+                self.last_quick_release_ms = release
+            else:
+                self.last_full_release_ms = release
+                self.preview = None
+            # A pitch immediately after startup may have less than 1.5s of lead-in.
+            # The pose gate still requires a visible windup and the full flight.
+            left = bisect_left(times, release - 1500)
+            right = bisect_right(times, release + 1500)
+            for measured in self._scan(window[left:right], fps, verify=True, quick=quick):
+                track = measured[0]
+                arrival = track[-1].timestamp_ms
+                if (abs(track[0].timestamp_ms - release) > 250 or arrival <= self.last_catch_ms + 1050
+                        or now - arrival < 200):
+                    continue
+                if quick:
+                    if len(track) >= 8:
+                        self.preview = measured
+                else:
+                    self.last_catch_ms = arrival
+                    results.append(measured)
+                break
+
+        # Preserve the far-field fallback when no usable pitcher skeleton is visible.
+        if (not releases and self.camera_angle == "behind_pitcher" and span_ms >= 2000
+                and now - self.last_unguided_ms >= 1050 and not any(state.keypoints is not None for state in states)):
+            self.last_unguided_ms = now
+            for measured in self._scan(window, fps, verify=True):
+                track = measured[0]
+                if now - track[0].timestamp_ms >= 1500 and track[-1].timestamp_ms > self.last_catch_ms + 1050:
+                    self.last_catch_ms = track[-1].timestamp_ms
+                    results.append(measured)
+        return results
+
+
+def run_live_camera(camera_index: int, distance_m: float, camera_angle: str, flight_distance_m: Optional[float] = None) -> int:
+    pose_model = REPO_ROOT / "public" / "models" / "pitcher_pose_int8.onnx"
+    if extract_temporal_ball_tracks is None:
+        print("即時模式需要三幀差分引擎。", file=sys.stderr)
+        return 1
+    analyzer = None
+    if flight_distance_m is None:
+        if PitcherPoseGate is None or not pose_model.exists():
+            print("自動即時測速需要骨架模型。", file=sys.stderr)
+            return 1
+        analyzer = LiveCameraAnalyzer(PitcherPoseGate(onnx_path=pose_model), distance_m, camera_angle)
+    calibration_analyzer = None
+    if (flight_distance_m is not None and camera_angle == "behind_pitcher" and
+            PitcherPoseGate is not None and pose_model.exists()):
+        calibration_analyzer = LiveCameraAnalyzer(PitcherPoseGate(onnx_path=pose_model), distance_m, camera_angle)
+    capture = cv2.VideoCapture(camera_index)
+    window_name = "SmartScout Live"
+    if not capture.isOpened():
+        capture.release()
+        print("無法開啟桌面相機。", file=sys.stderr)
+        return 1
+    capture.set(cv2.CAP_PROP_FPS, 30)
+    cv2.setNumThreads(min(2, cv2.getNumThreads()))
+    minimum_step = 24 if capture.get(cv2.CAP_PROP_FPS) > 40 else 0
+    frames: deque[LiveCameraFrame] = deque(maxlen=240)
+    pending = None
+    latest = None
+    last_capture = -math.inf
+    next_scan = None
+    index = 0
+    checkpoints = []
+    preview_size = None
+    last_calibrated_arrival = -math.inf
+    calibrated_speed = None
+    started_ms = time.perf_counter() * 1000
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    def select_checkpoint(event, x, y, _flags, _data):
+        if event != cv2.EVENT_LBUTTONDOWN or preview_size is None or len(checkpoints) >= 2:
+            return
+        width, height = preview_size
+        cx, cy = x / width, y / height
+        if not (0 <= cx <= 1 and 0 <= cy <= 1):
+            return
+        if not checkpoints:
+            size = (0.28, 0.34) if camera_angle == "behind_pitcher" else (0.12, 0.18)
+            checkpoints.append(Checkpoint(cx, cy, *size))
+        elif math.hypot(cx - checkpoints[0].x, cy - checkpoints[0].y) >= 0.08:
+            size = (0.13, 0.21) if camera_angle == "behind_pitcher" else (0.24, 0.38)
+            checkpoints.append(Checkpoint(cx, cy, *size))
+
+    def analyze_checkpoints(window, release, arrival):
+        height, width = window[-1].image.shape[:2]
+        times = [frame.timestamp_ms for frame in window]
+        fps = 1000 * (len(times) - 1) / (times[-1] - times[0])
+        if calibration_analyzer is not None:
+            calibration_analyzer.cached_poses = {
+                index: pose for index, pose in calibration_analyzer.cached_poses.items() if index >= window[0].index
+            }
+            guided = calibration_analyzer._scan(window, fps, verify=False)
+            confirmed = [measurement for track, _, _ in guided if len(track) >= 8
+                         if (measurement := measure_checkpoint_flight(track, release, arrival, width, height, flight_distance_m))]
+            if confirmed:
+                return confirmed
+        left = max(0.0, min(release.x - release.width / 2, arrival.x - arrival.width / 2) - 0.04)
+        right = min(1.0, max(release.x + release.width / 2, arrival.x + arrival.width / 2) + 0.04)
+        tracks = extract_temporal_ball_tracks(
+            [frame.image for frame in window], fps, camera_angle=camera_angle,
+            horizontal_bounds=(left, right), frame_timestamps_ms=times,
+        )
+        return [measurement for track in tracks if len(track) >= 8
+                if (measurement := measure_checkpoint_flight(track, release, arrival, width, height, flight_distance_m))]
+
+    print("桌面相機已啟動，等待投球。按 Esc 停止。", flush=True)
+    try:
+        if flight_distance_m is not None:
+            cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
+            cv2.setMouseCallback(window_name, select_checkpoint)
+            print("請在相機畫面先點出手位置，再點球通過本壘或球網的位置。", flush=True)
+        while True:
+            ok, image = capture.read()
+            if not ok:
+                print("相機影格擷取中斷。", file=sys.stderr)
+                return 1
+            now = time.perf_counter() * 1000 - started_ms
+            h, w = image.shape[:2]
+            preview_size = (w, h)
+            if now - last_capture >= minimum_step:
+                scale = min(1, 540 / min(w, h))
+                sample = image if scale == 1 else cv2.resize(image, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+                if frames and frames[-1].image.shape != sample.shape:
+                    frames.clear()
+                    latest = None
+                    next_scan = None
+                if next_scan is None:
+                    next_scan = now + 850
+                frames.append(LiveCameraFrame(index, now, sample))
+                last_capture = now
+                index += 1
+                while frames and now - frames[0].timestamp_ms > 8000:
+                    frames.popleft()
+
+            if pending is not None and pending[0].done():
+                result, (mh, mw) = pending
+                measured = result.result()
+                if frames and frames[-1].image.shape[:2] == (mh, mw):
+                    if flight_distance_m is not None:
+                        for measurement in sorted(measured, key=lambda item: item.arrival_ms):
+                            if measurement.arrival_ms <= last_calibrated_arrival + 1050:
+                                continue
+                            last_calibrated_arrival = measurement.arrival_ms
+                            calibrated_speed = measurement.average_kmh
+                            print(f"平均球速 {calibrated_speed:.1f} km/h ｜ 影格範圍 "
+                                  f"{measurement.min_kmh:.1f}–{measurement.max_kmh:.1f} km/h", flush=True)
+                        measured = []
+                    for track, flight_ms, speed in measured:
+                        metrics = compute_metrics(track, flight_ms, speed, mw, mh, camera_angle)
+                        latest = (speed, metrics)
+                        spin = metrics["total_spin_rpm"]
+                        spin_text = "—" if spin is None else f"{spin} rpm"
+                        print(
+                            f"球速 {speed:.1f} km/h ｜ 飛行 {flight_ms:.1f} ms ｜ {len(track)} 幀"
+                            f" ｜ {metrics['pitch_type']} ｜ IVB {metrics['vertical_break_cm']:+.1f} cm"
+                            f" ｜ HB {metrics['horizontal_break_cm']:+.1f} cm ｜ 估算轉速 {spin_text}",
+                            flush=True,
+                        )
+                pending = None
+            if pending is None and frames and next_scan is not None and (flight_distance_m is None or len(checkpoints) == 2):
+                # Advance on the capture clock. While analysis is in flight, retain
+                # its next overlapping window so a later pitch can still be verified.
+                end_ms = max(next_scan, frames[0].timestamp_ms + 850)
+                if frames[-1].timestamp_ms >= end_ms:
+                    window = [frame for frame in frames if end_ms - 4500 <= frame.timestamp_ms <= end_ms]
+                    future = (executor.submit(analyzer.analyze, window) if analyzer is not None
+                              else executor.submit(analyze_checkpoints, window, *checkpoints))
+                    pending = (future, window[-1].image.shape[:2])
+                    next_scan = max(end_ms + 300, frames[-1].timestamp_ms)
+
+            preview = analyzer.preview if analyzer is not None else None
+            if preview:
+                track, flight_ms, speed = preview
+                cv2.putText(image, f"Preview {speed:.1f} km/h  {flight_ms:.0f} ms", (18, 44),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.95, (80, 232, 255), 2)
+            elif latest:
+                speed, metrics = latest
+                image = draw_tapered_ribbon(image, metrics["ribbon_start"], metrics["ribbon_ctrl"],
+                                            metrics["ribbon_end"], 1.0, (239, 68, 68), camera_angle)
+                cv2.putText(image, f"{speed:.1f} km/h", (18, 44), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (255, 255, 255), 2)
+            if flight_distance_m is not None:
+                image = image.copy()
+                for checkpoint in checkpoints:
+                    cv2.drawMarker(image, (round(checkpoint.x * w), round(checkpoint.y * h)), (80, 232, 255))
+                label = (f"Average {calibrated_speed:.1f} km/h" if calibrated_speed is not None
+                         else ("Select release" if not checkpoints else "Select plate or net" if len(checkpoints) == 1
+                               else "Ready"))
+                cv2.putText(image, label, (18, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 2)
+            cv2.imshow(window_name, image)
+            if cv2.waitKey(1) == 27:
+                return 0
+            try:
+                if cv2.getWindowProperty(window_name, cv2.WND_PROP_VISIBLE) < 1:
+                    return 0
+            except cv2.error:
+                return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        capture.release()
+        cv2.destroyAllWindows()
+        executor.shutdown(cancel_futures=True)
 
 
 def generate_scout_report_png(results: List[PitchResult], out_png: Path) -> None:
@@ -918,7 +1513,9 @@ def export_highlight_reel(clip_paths: List[Path], out_mp4: Path) -> bool:
 
 def main():
     parser = argparse.ArgumentParser(description="SmartScout AI Desktop High-Precision Batch Studio")
-    parser.add_argument("inputs", nargs="+", help="One or more video files or folders")
+    parser.add_argument("inputs", nargs="*", help="One or more video files or folders")
+    parser.add_argument("--camera", type=int, help="Open a local camera and refine pitch timing from buffered frames")
+    parser.add_argument("--flight-distance", type=float, help="Measured distance between two manually selected camera checkpoints")
     parser.add_argument("-o", "--output", default=str(DEFAULT_OUTPUT_DIR), help="Output folder")
     parser.add_argument("--distance", type=float, default=18.44, help="Pitching distance in meters (default 18.44)")
     parser.add_argument("--angle", choices=["behind_pitcher", "behind_catcher"], default="behind_pitcher")
@@ -928,6 +1525,12 @@ def main():
     parser.add_argument("--model320", default=str(DEFAULT_MODEL_320))
     parser.add_argument("--model640", default=str(DEFAULT_MODEL_640))
     args = parser.parse_args()
+    if args.flight_distance is not None and (args.camera is None or not math.isfinite(args.flight_distance) or args.flight_distance <= 0):
+        parser.error("--flight-distance requires --camera and a positive distance in meters")
+    if args.camera is not None:
+        if args.camera < 0 or args.inputs or not 3 < args.distance <= 40:
+            parser.error("Use a non-negative camera index and a valid distance without video inputs")
+        return run_live_camera(args.camera, args.distance, args.angle, args.flight_distance)
 
     videos: List[Path] = []
     exts = {".mp4", ".mov", ".m4v", ".mkv", ".avi"}
@@ -1026,4 +1629,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

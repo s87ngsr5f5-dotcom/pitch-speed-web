@@ -3,7 +3,7 @@ import { parsePitcherPose } from '../core/pitcherPoseGate';
 
 type PoseInMsg =
   | { type: 'INIT'; poseModelUrl: string; wasmPaths: string }
-  | { type: 'POSE'; bitmap: ImageBitmap; timestampMs: number; origWidth: number; origHeight: number };
+  | { type: 'POSE'; bitmap: ImageBitmap; timestampMs: number; origWidth: number; origHeight: number; distantPitcher?: boolean };
 
 type PoseOutMsg =
   | { type: 'READY' }
@@ -34,8 +34,7 @@ async function fetchBytes(url: string): Promise<Uint8Array | null> {
   return null;
 }
 
-workerScope.onmessage = async (event: MessageEvent<PoseInMsg>) => {
-  const msg = event.data;
+async function runPoseMessage(msg: PoseInMsg): Promise<void> {
   if (msg.type === 'INIT') {
     try {
       ort.env.wasm.numThreads = 1;
@@ -89,7 +88,7 @@ workerScope.onmessage = async (event: MessageEvent<PoseInMsg>) => {
         scale: scale / bitmapToOrig,
         origW: msg.origWidth,
         origH: msg.origHeight,
-      });
+      }, 0.3, msg.distantPitcher);
       workerScope.postMessage({
         type: 'POSE_RESULT',
         timestampMs: msg.timestampMs,
@@ -101,4 +100,11 @@ workerScope.onmessage = async (event: MessageEvent<PoseInMsg>) => {
       msg.bitmap.close();
     }
   }
+}
+
+// Camera pose and buffered verification share this worker's canvas and tensor buffer.
+let poseQueue = Promise.resolve();
+workerScope.onmessage = ({ data }) => {
+  const run = () => runPoseMessage(data);
+  poseQueue = poseQueue.then(run, run);
 };

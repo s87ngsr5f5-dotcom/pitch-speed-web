@@ -18,7 +18,11 @@ struct CameraPreviewView: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: PreviewUIView, context: Context) {}
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {
+        if let connection = uiView.previewLayer.connection, connection.isVideoOrientationSupported {
+            connection.videoOrientation = .portrait
+        }
+    }
 }
 
 struct TaperedRibbonOverlay: View {
@@ -84,39 +88,147 @@ struct TaperedRibbonOverlay: View {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var camera = CameraManager()
     @State private var showHistory = false
     @State private var selectedVideoItem: PhotosPickerItem?
+    @State private var calibrating = false
+    @State private var calibrationPoints: [CGPoint] = []
+    @State private var calibrationDistance = ""
+
+    private var measuredDistance: Double? {
+        let value = Double(calibrationDistance.replacingOccurrences(of: ",", with: "."))
+        return value.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+    }
+
+    private func calibrationOverlay(in viewport: CGSize) -> some View {
+        let width = max(1, camera.videoSize.width), height = max(1, camera.videoSize.height)
+        let scale = max(viewport.width / width, viewport.height / height)
+        let fitted = CGSize(width: width * scale, height: height * scale)
+        let inset = CGPoint(x: (viewport.width - fitted.width) / 2, y: (viewport.height - fitted.height) / 2)
+        return ZStack {
+            Color.clear.contentShape(Rectangle()).gesture(SpatialTapGesture().onEnded { tap in
+                guard calibrating, calibrationPoints.count < 2, fitted.width > 0, fitted.height > 0 else { return }
+                let point = CGPoint(x: (tap.location.x - inset.x) / fitted.width, y: (tap.location.y - inset.y) / fitted.height)
+                guard point.x >= 0, point.x <= 1, point.y >= 0, point.y <= 1 else { return }
+                if let first = calibrationPoints.first, hypot(first.x - point.x, first.y - point.y) < 0.08 { return }
+                calibrationPoints.append(point)
+            })
+            ForEach(Array(calibrationPoints.enumerated()), id: \.offset) { _, point in
+                Image(systemName: "plus.circle.fill").foregroundStyle(.yellow)
+                    .position(x: inset.x + fitted.width * point.x, y: inset.y + fitted.height * point.y)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
 
     var body: some View {
         ZStack {
-            CameraPreviewView(session: camera.session)
-                .ignoresSafeArea()
-
-            // Live ball trail dots during flight
-            GeometryReader { geo in
-                ForEach(Array(camera.liveDots.enumerated()), id: \.offset) { _, pt in
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 10, height: 10)
-                        .shadow(color: .red, radius: 4)
-                        .position(x: pt.x * geo.size.width, y: pt.y * geo.size.height)
+            if camera.isReviewingImport {
+                Color.black.ignoresSafeArea()
+                if let frame = camera.reviewFrame, let pitch = camera.currentPitch {
+                    ZStack {
+                        Image(uiImage: frame).resizable()
+                        TaperedRibbonOverlay(pitch: pitch)
+                    }
+                    .aspectRatio(frame.size.width / max(1, frame.size.height), contentMode: .fit)
+                    .ignoresSafeArea()
+                }
+            } else {
+                CameraPreviewView(session: camera.session).ignoresSafeArea()
+                if calibrating || calibrationPoints.count == 2 {
+                    GeometryReader { geometry in
+                        calibrationOverlay(in: geometry.size)
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(calibrating)
                 }
             }
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
 
-            // Finalized 3D tapered trajectory ribbon
-            if let pitch = camera.currentPitch {
-                TaperedRibbonOverlay(pitch: pitch)
-                    .ignoresSafeArea()
+            if !camera.isReviewingImport && !calibrating && calibrationPoints.isEmpty {
+                // Match the preview layer's centered resizeAspectFill crop.
+                GeometryReader { geo in
+                    let source = camera.videoSize
+                    let scale = max(geo.size.width / max(1, source.width), geo.size.height / max(1, source.height))
+                    let rendered = CGSize(width: source.width * scale, height: source.height * scale)
+                    ZStack(alignment: .topLeading) {
+                        ForEach(Array(camera.liveDots.enumerated()), id: \.offset) { _, pt in
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 10, height: 10)
+                                .shadow(color: .red, radius: 4)
+                                .position(x: pt.x * rendered.width, y: pt.y * rendered.height)
+                        }
+                        if let pitch = camera.liveEstimate ?? camera.currentPitch {
+                            TaperedRibbonOverlay(pitch: pitch)
+                        }
+                    }
+                    .frame(width: rendered.width, height: rendered.height)
+                    .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
             }
 
             // HUD Overlay
             VStack(spacing: 10) {
                 topBar
+                if !camera.isReviewingImport {
+                    if calibrating {
+                        VStack(spacing: 6) {
+                            Text(calibrationPoints.isEmpty ? "點選出手位置" : calibrationPoints.count == 1 ? "點選球通過本壘或球網的位置" : "輸入兩點間的實測飛行距離")
+                            TextField("實測飛行距離（公尺）", text: $calibrationDistance)
+                                .keyboardType(.decimalPad)
+                                .textFieldStyle(.roundedBorder)
+                            HStack {
+                                Button("開始測速") {
+                                    guard calibrationPoints.count == 2, let distance = measuredDistance else { return }
+                                    camera.setFlightCalibration(FlightCalibration(
+                                        release: calibrationPoints[0], arrival: calibrationPoints[1],
+                                        distance: distance, angle: camera.cameraAngle))
+                                    calibrating = false
+                                }
+                                .disabled(calibrationPoints.count != 2 || measuredDistance == nil)
+                                Button("取消") {
+                                    calibrating = false
+                                    calibrationPoints.removeAll()
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(10)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+                    } else {
+                        Button(calibrationPoints.count == 2 ? "回到自動測速" : "校準測速") {
+                            if calibrationPoints.count == 2 {
+                                calibrationPoints.removeAll()
+                                camera.setFlightCalibration(nil)
+                            } else {
+                                calibrating = true
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                if camera.isReviewingImport {
+                    Button("返回即時相機") {
+                        camera.currentPitch = nil
+                        camera.returnToCamera()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
                 Spacer()
-                if let pitch = camera.currentPitch {
+                if let estimate = camera.liveEstimate, !camera.isReviewingImport, !calibrating, calibrationPoints.isEmpty {
+                    VStack(spacing: 4) {
+                        Text(String(format: "%.1f km/h", estimate.speedKmh))
+                            .font(.system(size: 38, weight: .heavy, design: .rounded))
+                        Text(String(format: "即時估算 · 飛行 %.1f ms · 精算中", estimate.flightTimeMs))
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(14)
+                    .background(Color.black.opacity(0.76), in: RoundedRectangle(cornerRadius: 18))
+                } else if let pitch = camera.currentPitch, camera.isReviewingImport || (!calibrating && calibrationPoints.isEmpty) {
                     statsCard(pitch)
                 } else {
                     Text(camera.statusText)
@@ -131,6 +243,10 @@ struct ContentView: View {
         }
         .onAppear { camera.start() }
         .onDisappear { camera.stop() }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { camera.start() }
+            if phase == .background { camera.stop() }
+        }
         .sheet(isPresented: $showHistory) {
             historySheet
         }
@@ -159,6 +275,11 @@ struct ContentView: View {
 
             Button {
                 camera.cameraAngle = camera.cameraAngle == .behindPitcher ? .behindCatcher : .behindPitcher
+                if calibrating || !calibrationPoints.isEmpty {
+                    calibrating = false
+                    calibrationPoints.removeAll()
+                    camera.setFlightCalibration(nil)
+                }
             } label: {
                 Text(camera.cameraAngle.label)
                     .font(.caption.weight(.semibold))
@@ -167,10 +288,12 @@ struct ContentView: View {
                     .background(Color.black.opacity(0.62), in: Capsule())
             }
 
-            Button {
-                camera.cycleDistance()
+            Menu {
+                Button("少棒 · 14.0 m") { camera.distanceMeters = 14.0 }
+                Button("青少棒 · 16.5 m") { camera.distanceMeters = 16.5 }
+                Button("成棒 · 18.44 m") { camera.distanceMeters = 18.44 }
             } label: {
-                Text(String(format: "%.2gm", camera.distanceMeters))
+                Text(String(format: "%gm", camera.distanceMeters))
                     .font(.caption.weight(.bold))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 6)
@@ -196,15 +319,6 @@ struct ContentView: View {
             } label: {
                 Image(systemName: camera.autoSaveToPhotos ? "record.circle.fill" : "record.circle")
                     .foregroundColor(camera.autoSaveToPhotos ? .red : .gray)
-                    .padding(8)
-                    .background(Color.black.opacity(0.62), in: Circle())
-            }
-
-            Button {
-                camera.voiceAnnounce.toggle()
-            } label: {
-                Image(systemName: camera.voiceAnnounce ? "speaker.wave.2.fill" : "speaker.slash.fill")
-                    .foregroundColor(.white)
                     .padding(8)
                     .background(Color.black.opacity(0.62), in: Circle())
             }
@@ -258,15 +372,15 @@ struct ContentView: View {
                 metricCell("進壘速度", String(format: "%.1f", p.plateSpeedKmh))
                 metricCell("垂直變化", String(format: "%+.1f cm", p.verticalBreakCm))
                 metricCell("水平變化", String(format: "%+.1f cm", p.horizontalBreakCm))
-                metricCell("總轉速", "\(p.totalSpinRpm)")
-                metricCell("有效轉速", "\(p.activeSpinRpm)")
-                metricCell("旋轉效率", "\(p.efficiencyPct)%")
-                metricCell("旋轉方向", p.spinDirection)
-                metricCell("陀螺角度", "\(p.gyroDegree)°")
+                metricCell("總轉速", p.totalSpinRpm.map { "\($0)" } ?? "未測得")
+                metricCell("有效轉速", p.activeSpinRpm.map { "\($0)" } ?? "未測得")
+                metricCell("旋轉效率", p.efficiencyPct.map { "\($0)%" } ?? "未測得")
+                metricCell("旋轉方向", p.spinDirection ?? "未測得")
+                metricCell("陀螺角度", p.gyroDegree.map { "\($0)°" } ?? "未測得")
             }
 
             HStack {
-                Text("飛行 \(Int(p.flightTimeMs))ms · \(p.detectionCount) 幀")
+                Text(String(format: "飛行 %.1f ms · %d 幀", p.flightTimeMs, p.detectionCount))
                     .font(.caption2)
                     .foregroundColor(.gray)
                 Spacer()
@@ -301,7 +415,7 @@ struct ContentView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("#\(pitch.pitchNumber) · \(pitch.pitchType)")
                             .font(.headline)
-                        Text(String(format: "VB %+.1f / HB %+.1f cm · %d rpm", pitch.verticalBreakCm, pitch.horizontalBreakCm, pitch.totalSpinRpm))
+                        Text(String(format: "VB %+.1f / HB %+.1f cm", pitch.verticalBreakCm, pitch.horizontalBreakCm) + (pitch.totalSpinRpm.map { " · \($0) rpm" } ?? ""))
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
@@ -310,6 +424,12 @@ struct ContentView: View {
                         .font(.title3.weight(.heavy))
                         .foregroundColor(pitch.accentColor)
                 }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    camera.showPitch(pitch)
+                    showHistory = false
+                }
+                .accessibilityAddTraits(.isButton)
             }
             .navigationTitle("本次投球紀錄")
             .toolbar {

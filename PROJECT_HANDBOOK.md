@@ -10,7 +10,7 @@
 |---|---|---|---|---|
 | **1. 網頁 PWA 版** | 免安裝、手機 Safari / 電腦即開即用；支援連續測速、自動存片至 IndexedDB、上傳影片 0.25x 流暢畫軌跡 | 網址即開；iPhone Safari「分享 → 加入主畫面」；更新只要重新整理 | `YOLO11n @ 320×320 FP32`（`9.96 MB`，2.38 秒載入，~20 FPS）＋ **`YOLO11n-pose INT8`（`3.07 MB`，背景懶載入出手閘門）** | 已知球場 10/10 命中，雷達對照 **MAE = 4.79 km/h**；已整合三端統一出手閘門防準備期誤測 |
 | **2. Windows 電腦工作站** | **準度與畫質天花板**；批次吃單支或整個資料夾，自動輸出 SmartScout 3D 漸細彩帶＋繁中 8 項數據卡 `.mp4`（iPhone/LINE/Reels 相容）＋ `session_report.csv` | 雙擊桌面 **`SmartScout AI 測速工作站`** 捷徑；日後點右上角 **「🔄 檢查並更新」** 自動同步 GitHub 最新版 | 雙球體模型（`YOLO11n@320` ＋ `YOLO11s@640`）＋ **`YOLO11n-pose` 17 點骨架出手閘門**（含靜態背景抑制＋速度外推追蹤） | 已實測通過 `act_01`、`act_03`、`act_04` 王建凱（`125.3 km/h`）、`act_05`、`act_06` 並自動攔截無準備動作假出手 |
-| **3. iPhone 原生 60fps App** | **跳脫網頁算力上限**；Apple Neural Engine (CoreML) 真正跑滿 **60fps**、低發熱、螢幕恆亮、中文語音報速、每球無縫直存 iPhone「照片」App | GitHub Actions 雲端 macOS 自動編譯 `.ipa`（免 Mac）→ Windows 用 **Sideloadly** 裝進 iPhone（詳見 `ios-app/README.md`） | 雙 CoreML 模型（FP16 ANE：`640 高精度` ＋ `320 極速`）＋ **Apple Vision `VNDetectHumanBodyPoseRequest` 17 點骨架出手閘門** | 320 首版 `.ipa` 已 100% 綠燈；雙模型 `640+320` ＋ Vision 出手閘門整合完成 |
+| **3. iPhone 原生 60fps App** | **跳脫網頁算力上限**；Apple Neural Engine (CoreML) 真正跑滿 **60fps**、低發熱、螢幕恆亮、每球無縫直存 iPhone「照片」App | GitHub Actions 雲端 macOS 自動編譯 `.ipa`（免 Mac）→ Windows 用 **Sideloadly** 裝進 iPhone（詳見 `ios-app/README.md`） | 雙 CoreML 模型（FP16 ANE：`640 高精度` ＋ `320 極速`）＋ **Apple Vision `VNDetectHumanBodyPoseRequest` 17 點骨架出手閘門** | 320 首版 `.ipa` 已 100% 綠燈；雙模型 `640+320` ＋ Vision 出手閘門整合完成 |
 
 ---
 
@@ -132,7 +132,7 @@ pitch-speed-web/
 │       ├── Camera/CameraManager.swift       # 60/120fps 相機＋靜態抗雜訊追蹤＋背景燒錄 3D 彩帶存相簿
 │       ├── Engine/CoreMLBallDetector.swift  # Apple Neural Engine 640px/320px + 2.8x ROI 局部放大
 │       ├── Engine/PitcherPoseGate.swift     # Apple Vision 17 點骨架出手閘門（強峰覆寫＋球褲/握球屏蔽）
-│       ├── Engine/PitchPhysicsEngine.swift  # 測速、7球種變化量＋中文語音報速
+│       ├── Engine/PitchPhysicsEngine.swift  # 測速、7球種變化量
 │       ├── Views/ContentView.swift          # 全螢幕 3D 彩帶 HUD＋640/320、60/120fps、距離切換
 │       └── Models/                          # ball_yolo11s_640.pt + ball_yolo11n.pt
 └── .github/workflows/

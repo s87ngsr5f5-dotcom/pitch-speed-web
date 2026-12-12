@@ -1,11 +1,12 @@
 import { BallDetection } from '../types';
-import { PitcherExclusionSnapshot, PoseReleaseEvent } from './pitcherPoseGate';
+import { isNearCatcherGlove, matchesDistantPitcherRelease, PitcherExclusionSnapshot, PoseKeypoints, PoseReleaseEvent } from './pitcherPoseGate';
 
 export interface MotionFrame {
   timestampMs: number;
   gray: Uint8Array;
   /** Optional pitcher torso/pants & hand snapshot in ORIGINAL video pixel coordinates */
   exclusion?: PitcherExclusionSnapshot | null;
+  catcherPose?: PoseKeypoints | null;
 }
 
 interface CandidateBlob {
@@ -129,6 +130,30 @@ function isCameraSteady(
   return true;
 }
 
+/** A ball approaching a fixed camera grows, or moves faster across the image as it closes in. */
+export function hasApproachingPerspective(
+  track: readonly { x: number; y: number; timestampMs: number; size: number }[],
+): boolean {
+  if (track.length < 6) return false;
+  const third = Math.floor(track.length / 3);
+  const early = track.slice(0, third);
+  const middle = track.slice(third, -third);
+  const late = track.slice(-third);
+  const medianSize = (part: typeof track) => {
+    const sizes = part.map(({ size }) => size).sort((a, b) => a - b);
+    return sizes[Math.floor(sizes.length / 2)];
+  };
+  const rate = (part: typeof track) => {
+    const a = part[0];
+    const b = part[part.length - 1];
+    return Math.hypot(b.x - a.x, b.y - a.y) / Math.max(1, b.timestampMs - a.timestampMs);
+  };
+  const establishedSize = Math.max(medianSize(early), medianSize(middle));
+  const endSize = medianSize(late);
+  return endSize >= establishedSize * 1.55 ||
+    (endSize >= establishedSize * 1.1 && rate(late) >= 1.38 * rate(early));
+}
+
 /**
  * Pose-Gated, Camera-Pan-Safe 3-Frame Temporal-Difference Ballistic Ball Tracker
  * (Web PWA parity with Desktop `temporal_ball_tracker.py`).
@@ -146,6 +171,10 @@ export function extractFlyingBallTrackFromFrames(
   origHeight: number,
   region?: { x: number; y: number; width: number; height: number } | null,
   releaseEvents?: PoseReleaseEvent[] | null,
+  cameraAngle: 'behind_pitcher' | 'behind_catcher' = 'behind_pitcher',
+  liveSamples?: BallDetection[],
+  differenceIntervalMs = 31.25,
+  onAlternatives?: (tracks: BallDetection[][]) => void,
 ): BallDetection[] {
   if (frames.length < 7 || procWidth < 32 || procHeight < 32) return [];
 
@@ -158,7 +187,7 @@ export function extractFlyingBallTrackFromFrames(
   dts.sort((a, b) => a - b);
   const medianDt = dts.length > 0 ? dts[Math.floor(dts.length / 2)] : 33.3;
   const estFps = Math.max(15, Math.min(240, 1000 / Math.max(4, medianDt)));
-  const stride = Math.max(1, Math.round(estFps / 32));
+  const stride = Math.max(1, Math.round(estFps * differenceIntervalMs / 1000));
   if (frames.length < stride * 2 + 5) return [];
 
   // Filter dominant release anchors (suppress minor pre-windup hand raises within 3.5s)
@@ -179,19 +208,44 @@ export function extractFlyingBallTrackFromFrames(
     return kept.length > 0 ? kept : base;
   })();
 
-  const minX = region ? Math.floor(region.x * procWidth) : Math.floor(procWidth * 0.02);
-  const maxX = region ? Math.ceil((region.x + region.width) * procWidth) : Math.ceil(procWidth * 0.98);
-  const minY = region ? Math.floor(region.y * procHeight) : Math.floor(procHeight * 0.06);
-  const maxY = region ? Math.ceil((region.y + region.height) * procHeight) : Math.ceil(procHeight * 0.80);
+  // Limit an automatic behind-catcher search to the observed pitcher and
+  // receiver. A distant launch often occupies only a few pixels in this area.
+  const approaching = cameraAngle === 'behind_catcher';
+  let scanRegion = region;
+  if (approaching && !scanRegion && strongReleases.length) {
+    const releasePoints = strongReleases.flatMap((event) => event.wristX === undefined || event.wristY === undefined
+      ? [] : [[event.wristX, event.wristY]]);
+    const glovePoints = frames.flatMap((frame) => {
+      if (!strongReleases.some(({ releaseMs }) => frame.timestampMs >= releaseMs + 250 &&
+          frame.timestampMs <= releaseMs + 1000)) return [];
+      return (frame.catcherPose ?? []).filter((point, index) => (index === 9 || index === 10) && point[2] >= 0.4);
+    });
+    if (releasePoints.length && glovePoints.length) {
+      const points = [...releasePoints, ...glovePoints];
+      const padding = Math.min(origWidth, origHeight) * 0.12;
+      const left = Math.max(0, Math.min(...points.map((point) => point[0])) - padding) / origWidth;
+      const right = Math.min(origWidth, Math.max(...points.map((point) => point[0])) + padding) / origWidth;
+      const top = Math.max(0, Math.min(...points.map((point) => point[1])) - padding) / origHeight;
+      const bottom = Math.min(origHeight, Math.max(...points.map((point) => point[1])) + padding) / origHeight;
+      if (right > left && bottom > top) scanRegion = { x: left, y: top, width: right - left, height: bottom - top };
+    }
+  }
+  const minX = scanRegion ? Math.floor(scanRegion.x * procWidth) : Math.floor(procWidth * 0.02);
+  const maxX = scanRegion ? Math.ceil((scanRegion.x + scanRegion.width) * procWidth) : Math.ceil(procWidth * 0.98);
+  const minY = scanRegion ? Math.floor(scanRegion.y * procHeight) : Math.floor(procHeight * 0.06);
+  const maxY = scanRegion ? Math.ceil((scanRegion.y + scanRegion.height) * procHeight) : Math.ceil(procHeight * 0.80);
 
+  const hasReceptionPoses = cameraAngle === 'behind_catcher' && frames.some((frame) => frame.catcherPose);
   const toProcX = procWidth / Math.max(1, origWidth);
   const toProcY = procHeight / Math.max(1, origHeight);
   const dimScale = Math.min(procWidth, procHeight) / 540;
-  const maxDim = Math.max(16, Math.round(34 * dimScale));
-  const maxArea = Math.max(130, Math.round(420 * dimScale * dimScale));
+  const largestLiveBall = liveSamples?.reduce((largest, sample) =>
+    Math.max(largest, sample.width * toProcX, sample.height * toProcY), 0) ?? 0;
+  const maxDim = Math.max(16, Math.round(34 * dimScale), Math.min(76, Math.ceil(largestLiveBall * 1.3)));
+  const maxArea = Math.max(130, Math.round(420 * dimScale * dimScale), Math.round(largestLiveBall * largestLiveBall * 0.8));
 
   const totalPixels = procWidth * procHeight;
-  const visited = new Uint8Array(totalPixels);
+  const changed = new Int32Array(totalPixels);
   const brightMask = new Uint8Array(totalPixels);
   const darkMask = new Uint8Array(totalPixels);
   const queue = new Int32Array(totalPixels);
@@ -211,15 +265,31 @@ export function extractFlyingBallTrackFromFrames(
     const next = frames[i + stride].gray;
 
     if (!isCameraSteady(prev, curr, next, procWidth, procHeight)) continue;
+    let scanX0 = minX, scanX1 = maxX, scanY0 = minY, scanY1 = maxY;
+    if (liveSamples && liveSamples.length >= 2) {
+      const first = liveSamples[0], last = liveSamples[liveSamples.length - 1];
+      if (ts < first.timestampMs - 150 || ts > last.timestampMs + 150) continue;
+      let endIndex = liveSamples.findIndex((sample) => sample.timestampMs >= ts);
+      if (endIndex < 0) endIndex = liveSamples.length - 1;
+      const a = liveSamples[Math.max(0, endIndex - 1)], b = liveSamples[endIndex];
+      const u = Math.max(0, Math.min(1, (ts - a.timestampMs) / Math.max(1, b.timestampMs - a.timestampMs)));
+      const centerX = (a.x + (b.x - a.x) * u) * toProcX;
+      const centerY = (a.y + (b.y - a.y) * u) * toProcY;
+      const radius = Math.max(procWidth * 0.15, largestLiveBall * 2);
+      scanX0 = Math.max(minX, Math.floor(centerX - radius));
+      scanX1 = Math.min(maxX, Math.ceil(centerX + radius));
+      scanY0 = Math.max(minY, Math.floor(centerY - radius));
+      scanY1 = Math.min(maxY, Math.ceil(centerY + radius));
+    }
 
     brightMask.fill(0);
     darkMask.fill(0);
-    let hasBright = false;
-    let hasDark = false;
+    let brightCount = 0;
+    let darkCount = 0;
 
-    for (let y = minY; y < maxY; y++) {
+    for (let y = scanY0; y < scanY1; y++) {
       const row = y * procWidth;
-      for (let x = minX; x < maxX; x++) {
+      for (let x = scanX0; x < scanX1; x++) {
         const idx = row + x;
         const c = curr[idx];
         const p = prev[idx];
@@ -228,10 +298,10 @@ export function extractFlyingBallTrackFromFrames(
         const d2 = c - n;
         if (c >= 92 && d1 >= 14 && d2 >= 14) {
           brightMask[idx] = 1;
-          hasBright = true;
+          changed[brightCount++] = idx;
         } else if (p >= 170 && n >= 170 && d1 <= -18 && d2 <= -18) {
           darkMask[idx] = 1;
-          hasDark = true;
+          changed[totalPixels - ++darkCount] = idx;
         }
       }
     }
@@ -263,95 +333,93 @@ export function extractFlyingBallTrackFromFrames(
     const blobs: CandidateBlob[] = [];
     const blobsA2: CandidateBlob[] = [];
     const extractFromMask = (mask: Uint8Array, polarity: 1 | -1) => {
-      visited.fill(0);
-      for (let y = minY; y < maxY; y++) {
-        const row = y * procWidth;
-        for (let x = minX; x < maxX; x++) {
-          const startIdx = row + x;
-          if (!mask[startIdx] || visited[startIdx]) continue;
+      const count = polarity === 1 ? brightCount : darkCount;
+      for (let index = 0; index < count; index++) {
+        const startIdx = changed[polarity === 1 ? index : totalPixels - 1 - index];
+        if (!mask[startIdx]) continue;
+        const y = Math.floor(startIdx / procWidth);
+        const x = startIdx - y * procWidth;
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = startIdx;
+        mask[startIdx] = 0;
 
-          let head = 0;
-          let tail = 0;
-          queue[tail++] = startIdx;
-          visited[startIdx] = 1;
+        let area = 0;
+        let sumX = 0;
+        let sumY = 0;
+        let sumB = 0;
+        let bx0 = x, bx1 = x, by0 = y, by1 = y;
 
-          let area = 0;
-          let sumX = 0;
-          let sumY = 0;
-          let sumB = 0;
-          let bx0 = x, bx1 = x, by0 = y, by1 = y;
+        while (head < tail) {
+          const p = queue[head++];
+          const py = Math.floor(p / procWidth);
+          const px = p - py * procWidth;
+          area++;
+          sumX += px;
+          sumY += py;
+          sumB += curr[p];
+          if (px < bx0) bx0 = px;
+          if (px > bx1) bx1 = px;
+          if (py < by0) by0 = py;
+          if (py > by1) by1 = py;
 
-          while (head < tail) {
-            const p = queue[head++];
-            const py = Math.floor(p / procWidth);
-            const px = p - py * procWidth;
-            area++;
-            sumX += px;
-            sumY += py;
-            sumB += curr[p];
-            if (px < bx0) bx0 = px;
-            if (px > bx1) bx1 = px;
-            if (py < by0) by0 = py;
-            if (py > by1) by1 = py;
-
-            if (px > minX && mask[p - 1] && !visited[p - 1]) {
-              visited[p - 1] = 1;
-              queue[tail++] = p - 1;
-            }
-            if (px + 1 < maxX && mask[p + 1] && !visited[p + 1]) {
-              visited[p + 1] = 1;
-              queue[tail++] = p + 1;
-            }
-            if (py > minY && mask[p - procWidth] && !visited[p - procWidth]) {
-              visited[p - procWidth] = 1;
-              queue[tail++] = p - procWidth;
-            }
-            if (py + 1 < maxY && mask[p + procWidth] && !visited[p + procWidth]) {
-              visited[p + procWidth] = 1;
-              queue[tail++] = p + procWidth;
-            }
+          if (px > scanX0 && mask[p - 1]) {
+            mask[p - 1] = 0;
+            queue[tail++] = p - 1;
           }
-
-          const bw = bx1 - bx0 + 1;
-          const bh = by1 - by0 + 1;
-          if (area < 2 || area > maxArea || Math.max(bw, bh) > maxDim) continue;
-          const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
-          if (aspect > 3.6) continue;
-
-          const cx = sumX / area;
-          const cy = sumY / area;
-          if (area === 2) {
-            const ry = Math.min(procHeight - 1, Math.max(0, Math.round(cy)));
-            const rx = Math.min(procWidth - 1, Math.max(0, Math.round(cx)));
-            const cIdx = ry * procWidth + rx;
-            const cd1 = curr[cIdx] - prev[cIdx];
-            const cd2 = curr[cIdx] - next[cIdx];
-            if (polarity === 1) {
-              if (cd1 + cd2 < 34) continue;
-            } else if (cd1 + cd2 > -40) {
-              continue;
-            }
+          if (px + 1 < scanX1 && mask[p + 1]) {
+            mask[p + 1] = 0;
+            queue[tail++] = p + 1;
           }
-
-          // Exclude pitcher's torso/pants/legs unless right next to throwing wrist
-          if (bodyBox && cx >= bodyBox.x0 && cx <= bodyBox.x1 && cy >= bodyBox.y0 && cy <= bodyBox.y1) {
-            const nearWrist = wrist && Math.hypot(cx - wrist.x, cy - wrist.y) <= wrist.torso * 0.45;
-            if (!nearWrist) continue;
+          if (py > scanY0 && mask[p - procWidth]) {
+            mask[p - procWidth] = 0;
+            queue[tail++] = p - procWidth;
           }
-          // Exclude pitcher's non-throwing glove hand
-          if (glove && glove.torso > 0 && Math.hypot(cx - glove.x, cy - glove.y) <= glove.torso * 0.28) {
+          if (py + 1 < scanY1 && mask[p + procWidth]) {
+            mask[p + procWidth] = 0;
+            queue[tail++] = p + procWidth;
+          }
+        }
+
+        const bw = bx1 - bx0 + 1;
+        const bh = by1 - by0 + 1;
+        if (area < 2 || area > maxArea || Math.max(bw, bh) > maxDim) continue;
+        const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
+        if (aspect > 3.6) continue;
+
+        const cx = sumX / area;
+        const cy = sumY / area;
+        if (area === 2) {
+          const ry = Math.min(procHeight - 1, Math.max(0, Math.round(cy)));
+          const rx = Math.min(procWidth - 1, Math.max(0, Math.round(cx)));
+          const cIdx = ry * procWidth + rx;
+          const cd1 = curr[cIdx] - prev[cIdx];
+          const cd2 = curr[cIdx] - next[cIdx];
+          if (polarity === 1) {
+            if (cd1 + cd2 < 34) continue;
+          } else if (cd1 + cd2 > -40) {
             continue;
           }
-
-          const tb: CandidateBlob = { x: cx, y: cy, w: bw, h: bh, area, brightness: sumB / area, polarity };
-          if (area === 2) blobsA2.push(tb);
-          else blobs.push(tb);
         }
+
+        // Exclude pitcher's torso/pants/legs unless right next to throwing wrist
+        if (!approaching && bodyBox && cx >= bodyBox.x0 && cx <= bodyBox.x1 && cy >= bodyBox.y0 && cy <= bodyBox.y1) {
+          const nearWrist = wrist && Math.hypot(cx - wrist.x, cy - wrist.y) <= wrist.torso * 0.45;
+          if (!nearWrist) continue;
+        }
+        // Exclude pitcher's non-throwing glove hand
+        if (!approaching && glove && glove.torso > 0 && Math.hypot(cx - glove.x, cy - glove.y) <= glove.torso * 0.28) {
+          continue;
+        }
+
+        const tb: CandidateBlob = { x: cx, y: cy, w: bw, h: bh, area, brightness: sumB / area, polarity };
+        if (area === 2) blobsA2.push(tb);
+        else blobs.push(tb);
       }
     };
 
-    if (hasBright) extractFromMask(brightMask, 1);
-    if (hasDark) extractFromMask(darkMask, -1);
+    if (brightCount) extractFromMask(brightMask, 1);
+    if (darkCount) extractFromMask(darkMask, -1);
 
     // Only include up to 12 brightest 2px distant-ball blobs in clean/low-clutter frames (<=25 larger blobs)
     if (blobs.length <= 85) {
@@ -379,6 +447,13 @@ export function extractFlyingBallTrackFromFrames(
 
   let bestTrack: TrackNode[] = [];
   let bestScore = -1;
+  const alternatives: { score: number; track: TrackNode[] }[] = [];
+  const sameArrival = (a: TrackNode[], b: TrackNode[]) => {
+    const lastA = a[a.length - 1];
+    const lastB = b[b.length - 1];
+    return Math.abs(lastA.timestampMs - lastB.timestampMs) <= 80 &&
+      Math.hypot(lastA.blob.x - lastB.blob.x, lastA.blob.y - lastB.blob.y) <= 18;
+  };
 
   for (let a = 0; a < candsByIdx.length - 5; a++) {
     const startEntry = candsByIdx[a];
@@ -386,12 +461,17 @@ export function extractFlyingBallTrackFromFrames(
     if (strongReleases.length > 0) {
       matchedRel =
         strongReleases.find(
-          (r) => startEntry.timestampMs >= r.releaseMs - 100 && startEntry.timestampMs <= r.releaseMs + 280,
+          (r) => startEntry.timestampMs >= r.releaseMs - 100 &&
+            startEntry.timestampMs <= r.releaseMs + (differenceIntervalMs > 50 && r.score >= 3.5 ? 460 : 280),
         ) ?? null;
       if (!matchedRel) continue;
     }
 
+    const distantPitcher = approaching ? frames[startEntry.frameIdx].exclusion : null;
     for (const b0 of startEntry.blobs) {
+      if (approaching && Math.max(b0.w, b0.h) > Math.max(5, Math.min(procWidth, procHeight) * 0.024)) continue;
+      const head = distantPitcher?.headPoint;
+      if (head && Math.hypot(b0.x / toProcX - head.x, b0.y / toProcY - head.y) <= head.torso * 0.3) continue;
       const seeds: Array<{ entryIdx: number; dist: number; blob: CandidateBlob }> = [];
       for (let b = a + 1; b < Math.min(candsByIdx.length, a + 4); b++) {
         const entryB = candsByIdx[b];
@@ -418,7 +498,7 @@ export function extractFlyingBallTrackFromFrames(
         let vx = (seed.blob.x - b0.x) / df0;
         let vy = (seed.blob.y - b0.y) / df0;
         let prevSpeed = Math.hypot(vx, vy);
-        let speedRatio = 0.85;
+        let speedRatio = approaching ? 1.08 : 0.85;
 
         for (let c = seed.entryIdx + 1; c < candsByIdx.length; c++) {
           const entryC = candsByIdx[c];
@@ -453,7 +533,7 @@ export function extractFlyingBallTrackFromFrames(
               dy <= vy * df + 8.5 * df &&
               Math.abs(dx - vx * df) <= Math.max(4.5, Math.abs(vx * df) * 0.9 + 3.5);
             const minSpdRatio = isGravityApex ? 0.22 : 0.38;
-            if (prevSpeed > 1.8 && (stepSpd < minSpdRatio * prevSpeed || stepSpd > 1.65 * prevSpeed)) continue;
+            if (prevSpeed > 1.8 && (stepSpd < minSpdRatio * prevSpeed || stepSpd > (approaching ? 2.1 : 1.65) * prevSpeed)) continue;
             if (cosSim < 0.68 && !isGravityApex) continue;
             const err = Math.hypot(cand.x - predX, cand.y - predY);
             const effTol = isGravityApex && df >= 2 ? Math.max(tol, 12.5) : tol;
@@ -468,7 +548,7 @@ export function extractFlyingBallTrackFromFrames(
             const newVy = (bestCand.y - last.blob.y) / df;
             const newSpd = Math.hypot(newVx, newVy);
             if (prevSpeed > 1.3) {
-              const instRatio = Math.max(0.55, Math.min(1.35, newSpd / prevSpeed));
+              const instRatio = Math.max(0.55, Math.min(approaching ? 1.6 : 1.35, newSpd / prevSpeed));
               speedRatio = 0.5 * speedRatio + 0.5 * instRatio;
             }
             vx = newVx;
@@ -500,7 +580,10 @@ export function extractFlyingBallTrackFromFrames(
             track[endI - 1].blob.x - track[endI - 2].blob.x,
             track[endI - 1].blob.y - track[endI - 2].blob.y,
           );
-          const isPostCatchGap = endI >= 8 && dfTail >= 2 && (st > prevSt * 1.25 || st < minStepBase * 1.4);
+          const previousGap = track[endI - 1].frameIdx - track[endI - 2].frameIdx;
+          const isPostCatchGap = endI >= 8 && dfTail >= 2 && (approaching
+            ? st / dfTail > (prevSt / Math.max(1, previousGap)) * 2.1 || st / dfTail < minStepBase * 0.75
+            : st > prevSt * 1.25 || st < minStepBase * 1.4);
           const align = (dx * ux + dy * uy) / Math.max(1e-6, st);
           if (st < minStepBase * 0.75 || align < 0.10 || isPostCatchGap) endI--;
           else break;
@@ -522,6 +605,24 @@ export function extractFlyingBallTrackFromFrames(
         trimmed = trimmed.slice(startI);
         if (trimmed.length < 6) continue;
 
+        const firstNode = trimmed[0];
+        if (cameraAngle === 'behind_catcher' && strongReleases.length > 0 &&
+            !matchesDistantPitcherRelease(strongReleases, firstNode.timestampMs,
+              firstNode.blob.x / toProcX, firstNode.blob.y / toProcY, Math.min(origWidth, origHeight))) {
+          continue;
+        }
+
+        const firstFrame = frames[firstNode.frameIdx];
+        const wrist = firstFrame?.exclusion?.throwingWrist;
+        if (matchedRel && wrist && wrist.torso >= origHeight * 0.045 &&
+            firstNode.timestampMs < matchedRel.releaseMs - 45 &&
+            Math.hypot(firstNode.blob.x / toProcX - wrist.x, firstNode.blob.y / toProcY - wrist.y) >
+              Math.max(wrist.torso * 0.8, origWidth * 0.085)) {
+          // A late pose peak may still warrant recovering an earlier launch near the hand.
+          // Distant blobs before the pose peak lack release evidence.
+          continue;
+        }
+
         const dtMs = trimmed[trimmed.length - 1].timestampMs - trimmed[0].timestampMs;
         const span = Math.hypot(
           trimmed[trimmed.length - 1].blob.x - trimmed[0].blob.x,
@@ -532,12 +633,24 @@ export function extractFlyingBallTrackFromFrames(
         const startSz = Math.max(...earlySzs);
         const endSz = Math.min(...lateSzs);
         const sizeRatio = Math.max(startSz / Math.max(1, endSz), Math.max(...lateSzs) / Math.max(1, Math.min(...earlySzs)));
+        const earlyAverage = earlySzs.reduce((sum, size) => sum + size, 0) / earlySzs.length;
+        const lateAverage = lateSzs.reduce((sum, size) => sum + size, 0) / lateSzs.length;
+        if (approaching && (lateAverage < earlyAverage * 1.12 ||
+            !hasApproachingPerspective(trimmed.map(({ blob, timestampMs }) => ({
+              x: blob.x, y: blob.y, size: Math.max(blob.w, blob.h), timestampMs,
+            }))))) continue;
         const minSpan = sizeRatio >= 1.45 && trimmed.length >= 8 ? procWidth * 0.022 : procWidth * 0.055;
         if (dtMs < 300 || dtMs > 900 || span < minSpan) continue;
 
         // Reject tracks that end on/inside the pitcher's own body or head/ears (even when leaning sideways on follow-through)
-        const endExcl = frames[trimmed[trimmed.length - 1].frameIdx]?.exclusion;
-        const endNode = trimmed[trimmed.length - 1].blob;
+        const end = trimmed[trimmed.length - 1];
+        const endExcl = frames[end.frameIdx]?.exclusion;
+        const endNode = end.blob;
+        if (hasReceptionPoses && ![-3, -2, -1, 0, 1, 2].some((frameOffset) => {
+          const frame = frames[end.frameIdx + frameOffset];
+          return frame?.catcherPose && Math.abs(frame.timestampMs - end.timestampMs) <= 105 &&
+            isNearCatcherGlove(frame.catcherPose, endNode.x / toProcX, endNode.y / toProcY, origHeight);
+        })) continue;
         if (endExcl?.bodyBox) {
           const bb = endExcl.bodyBox;
           const bx0 = bb.x0 * toProcX;
@@ -558,10 +671,18 @@ export function extractFlyingBallTrackFromFrames(
           }
         }
 
-        // Reject steep upward windup hand-raise trajectories
+        // A ball receding toward a distant catcher can rise steeply in the image.
+        // Require sustained shrinkage and retain the body and curvature checks.
         const upwardRise = trimmed[0].blob.y - trimmed[trimmed.length - 1].blob.y;
         const horizSpan = Math.abs(trimmed[trimmed.length - 1].blob.x - trimmed[0].blob.x);
-        if (upwardRise > procHeight * 0.04 && upwardRise > horizSpan * 0.45) continue;
+        const focusedDepthSearch = differenceIntervalMs > 50 && cameraAngle === 'behind_pitcher';
+        if (focusedDepthSearch) {
+          const recedingBall = trimmed.length >= 10 && earlyAverage >= lateAverage * 1.45 &&
+            Math.min(...earlySzs) > Math.max(...lateSzs);
+          if (!recedingBall || upwardRise < procHeight * 0.09 || horizSpan > upwardRise * 0.65) continue;
+        } else if (upwardRise > procHeight * 0.04 && upwardRise > horizSpan * 0.45) {
+          continue;
+        }
 
         // Quadratic parabola smoothness verification + gravity curvature
         const { meanErr, maxErr, ayCurv } = fitQuadraticResidual(trimmed);
@@ -601,6 +722,15 @@ export function extractFlyingBallTrackFromFrames(
           }
         }
 
+        if (onAlternatives && score >= 75) {
+          const duplicate = alternatives.findIndex(({ track }) => sameArrival(track, trimmed));
+          if (duplicate < 0 || alternatives[duplicate].score < score) {
+            if (duplicate >= 0) alternatives.splice(duplicate, 1);
+            alternatives.push({ score, track: trimmed });
+            alternatives.sort((a, b) => b.score - a.score);
+            if (alternatives.length > 5) alternatives.pop();
+          }
+        }
         if (score > bestScore && score >= 75) {
           bestScore = score;
           bestTrack = trimmed;
@@ -611,150 +741,181 @@ export function extractFlyingBallTrackFromFrames(
 
   if (bestTrack.length < 6) return [];
 
-  // Probe -1..-2 frames BEFORE first blob to recover motion-blurred fingertip release right at the pitcher's hand
-  const extTrack = [...bestTrack];
-  for (let backStep = 0; backStep < 2; backStep++) {
-    const firstNode = extTrack[0];
-    const secondNode = extTrack[1];
-    const fPrev = firstNode.frameIdx - 1;
-    if (fPrev - stride < 0 || fPrev + stride >= frames.length) break;
-    const dfFirst = Math.max(1, secondNode.frameIdx - firstNode.frameIdx);
-    const vx0 = (secondNode.blob.x - firstNode.blob.x) / dfFirst;
-    const vy0 = (secondNode.blob.y - firstNode.blob.y) / dfFirst;
-    const spd0 = Math.hypot(vx0, vy0);
-    // Perspective 1/Z^2 means the ball 1 frame closer to the pitcher moved ~1.15x further
-    const predPx = firstNode.blob.x - vx0 * 1.15;
-    const predPy = firstNode.blob.y - vy0 * 1.15;
-    const searchR = Math.round(Math.max(14, Math.min(36, spd0 * 0.75 + 10)));
-    const px0 = Math.max(0, Math.round(predPx - searchR));
-    const px1 = Math.min(procWidth - 1, Math.round(predPx + searchR));
-    const py0 = Math.max(0, Math.round(predPy - searchR));
-    const py1 = Math.min(procHeight - 1, Math.round(predPy + searchR));
-    const gCurr = frames[fPrev].gray;
-    const gPrev = frames[fPrev - stride].gray;
-    const gNext = frames[fPrev + stride].gray;
-    let cnt = 0, sx = 0, sy = 0, bx0 = px1, bx1 = px0, by0 = py1, by1 = py0;
-    for (let y = py0; y <= py1; y++) {
-      const row = y * procWidth;
-      for (let x = px0; x <= px1; x++) {
-        const idx = row + x;
-        const c = gCurr[idx], p = gPrev[idx], n = gNext[idx];
-        const hit =
-          firstNode.blob.polarity === 1
-            ? c >= 90 && c - p >= 12 && c - n >= 12
-            : p >= 165 && n >= 165 && c - p <= -14 && c - n <= -14;
-        if (hit) {
-          cnt++;
-          sx += x;
-          sy += y;
-          if (x < bx0) bx0 = x;
-          if (x > bx1) bx1 = x;
-          if (y < by0) by0 = y;
-          if (y > by1) by1 = y;
+  const toDetections = (track: TrackNode[], recoverDroppedArrival = false): BallDetection[] => {
+    // Probe -1..-2 frames BEFORE first blob to recover motion-blurred fingertip release right at the pitcher's hand
+    const extTrack = [...track];
+    for (let backStep = 0; backStep < 2; backStep++) {
+      const firstNode = extTrack[0];
+      const secondNode = extTrack[1];
+      const fPrev = firstNode.frameIdx - 1;
+      if (fPrev - stride < 0 || fPrev + stride >= frames.length) break;
+      const dfFirst = Math.max(1, secondNode.frameIdx - firstNode.frameIdx);
+      const vx0 = (secondNode.blob.x - firstNode.blob.x) / dfFirst;
+      const vy0 = (secondNode.blob.y - firstNode.blob.y) / dfFirst;
+      const spd0 = Math.hypot(vx0, vy0);
+      // Motion appears slower in earlier frames when the ball flies toward the camera.
+      const perspective = approaching ? 0.85 : 1.15;
+      const predPx = firstNode.blob.x - vx0 * perspective;
+      const predPy = firstNode.blob.y - vy0 * perspective;
+      const searchR = Math.round(Math.max(14, Math.min(36, spd0 * 0.75 + 10)));
+      const px0 = Math.max(minX, Math.round(predPx - searchR));
+      const px1 = Math.min(maxX - 1, Math.round(predPx + searchR));
+      const py0 = Math.max(minY, Math.round(predPy - searchR));
+      const py1 = Math.min(maxY - 1, Math.round(predPy + searchR));
+      const gCurr = frames[fPrev].gray;
+      const gPrev = frames[fPrev - stride].gray;
+      const gNext = frames[fPrev + stride].gray;
+      let cnt = 0, sx = 0, sy = 0, bx0 = px1, bx1 = px0, by0 = py1, by1 = py0;
+      for (let y = py0; y <= py1; y++) {
+        const row = y * procWidth;
+        for (let x = px0; x <= px1; x++) {
+          const idx = row + x;
+          const c = gCurr[idx], p = gPrev[idx], n = gNext[idx];
+          const hit =
+            firstNode.blob.polarity === 1
+              ? c >= 90 && c - p >= 12 && c - n >= 12
+              : p >= 165 && n >= 165 && c - p <= -14 && c - n <= -14;
+          if (hit) {
+            cnt++;
+            sx += x;
+            sy += y;
+            if (x < bx0) bx0 = x;
+            if (x > bx1) bx1 = x;
+            if (y < by0) by0 = y;
+            if (y > by1) by1 = y;
+          }
         }
       }
-    }
-    if (cnt >= 3 && cnt <= 650) {
-      const nx = sx / cnt;
-      const ny = sy / cnt;
-      const nbw = bx1 - bx0 + 1;
-      const nbh = by1 - by0 + 1;
-      const dotBack = (firstNode.blob.x - nx) * vx0 + (firstNode.blob.y - ny) * vy0;
-      const stepBack = Math.hypot(firstNode.blob.x - nx, firstNode.blob.y - ny);
-      const newSpanMs = extTrack[extTrack.length - 1].timestampMs - frames[fPrev].timestampMs;
-      const sizePlausible = Math.max(nbw, nbh) >= Math.max(firstNode.blob.w, firstNode.blob.h) * 0.7;
-      if (
-        dotBack > 0 &&
-        stepBack >= Math.max(1.5, spd0 * 0.45) &&
-        stepBack <= Math.max(42, spd0 * 2.2) &&
-        Math.hypot(nx - predPx, ny - predPy) <= searchR * 0.85 &&
-        sizePlausible &&
-        newSpanMs <= 900
-      ) {
-        extTrack.unshift({
-          frameIdx: fPrev,
-          timestampMs: frames[fPrev].timestampMs,
-          blob: { x: nx, y: ny, w: nbw, h: nbh, area: cnt, brightness: 200, polarity: firstNode.blob.polarity },
-        });
+      if (cnt >= 3 && cnt <= 650) {
+        const nx = sx / cnt;
+        const ny = sy / cnt;
+        const nbw = bx1 - bx0 + 1;
+        const nbh = by1 - by0 + 1;
+        const dotBack = (firstNode.blob.x - nx) * vx0 + (firstNode.blob.y - ny) * vy0;
+        const stepBack = Math.hypot(firstNode.blob.x - nx, firstNode.blob.y - ny);
+        const newSpanMs = extTrack[extTrack.length - 1].timestampMs - frames[fPrev].timestampMs;
+        const firstSize = Math.max(firstNode.blob.w, firstNode.blob.h);
+        const recoveredSize = Math.max(nbw, nbh);
+        const sizePlausible = approaching
+          ? recoveredSize <= firstSize * 1.15 + 1
+          : recoveredSize >= firstSize * 0.7;
+        if (
+          dotBack > 0 &&
+          stepBack >= Math.max(1.5, spd0 * 0.45) &&
+          stepBack <= Math.max(42, spd0 * 2.2) &&
+          Math.hypot(nx - predPx, ny - predPy) <= searchR * 0.85 &&
+          sizePlausible &&
+          newSpanMs <= 900
+        ) {
+          extTrack.unshift({
+            frameIdx: fPrev,
+            timestampMs: frames[fPrev].timestampMs,
+            blob: { x: nx, y: ny, w: nbw, h: nbh, area: cnt, brightness: 200, polarity: firstNode.blob.polarity },
+          });
+        } else {
+          break;
+        }
       } else {
         break;
       }
-    } else {
-      break;
     }
-  }
 
-  // Probe +1 frame after last blob for tiny catcher-mitt impact pixel
-  const lastNode = extTrack[extTrack.length - 1];
-  const prevNode = extTrack[extTrack.length - 2];
-  const fNext = lastNode.frameIdx + 1;
-  if (fNext - stride >= 0 && fNext + stride < frames.length) {
-    const dfLast = Math.max(1, lastNode.frameIdx - prevNode.frameIdx);
-    const predNx = lastNode.blob.x + ((lastNode.blob.x - prevNode.blob.x) / dfLast) * 0.85;
-    const predNy = lastNode.blob.y + ((lastNode.blob.y - prevNode.blob.y) / dfLast) * 0.85;
-    const px0 = Math.max(0, Math.round(predNx - 9));
-    const px1 = Math.min(procWidth - 1, Math.round(predNx + 9));
-    const py0 = Math.max(0, Math.round(predNy - 9));
-    const py1 = Math.min(procHeight - 1, Math.round(predNy + 9));
-    const gCurr = frames[fNext].gray;
-    const gPrev = frames[fNext - stride].gray;
-    const gNext = frames[fNext + stride].gray;
-    let cnt = 0, sx = 0, sy = 0, bx0 = px1, bx1 = px0, by0 = py1, by1 = py0;
-    for (let y = py0; y <= py1; y++) {
-      const row = y * procWidth;
-      for (let x = px0; x <= px1; x++) {
-        const idx = row + x;
-        const c = gCurr[idx], p = gPrev[idx], n = gNext[idx];
-        const hit =
-          lastNode.blob.polarity === 1
-            ? c >= 100 && c - p >= 14 && c - n >= 14
-            : p >= 165 && n >= 165 && c - p <= -14 && c - n <= -14;
-        if (hit) {
-          cnt++;
-          sx += x;
-          sy += y;
-          if (x < bx0) bx0 = x;
-          if (x > bx1) bx1 = x;
-          if (y < by0) by0 = y;
-          if (y > by1) by1 = y;
+    // Look for the last visible ball near the glove at its recorded frame time.
+    const lastNode = extTrack[extTrack.length - 1];
+    const prevNode = extTrack[extTrack.length - 2];
+    for (let step = 1; step <= (recoverDroppedArrival ? 2 : 1); step++) {
+      const fNext = lastNode.frameIdx + step;
+      if (fNext - stride < 0 || fNext + stride >= frames.length) break;
+      const dfLast = Math.max(1, lastNode.frameIdx - prevNode.frameIdx);
+      const elapsedMs = frames[fNext].timestampMs - lastNode.timestampMs;
+      const previousMs = lastNode.timestampMs - prevNode.timestampMs;
+      if (recoverDroppedArrival && (elapsedMs > 100 || previousMs <= 0)) break;
+      const factor = recoverDroppedArrival ? 0.85 * elapsedMs / previousMs : 0.85 / dfLast;
+      const predNx = lastNode.blob.x + (lastNode.blob.x - prevNode.blob.x) * factor;
+      const predNy = lastNode.blob.y + (lastNode.blob.y - prevNode.blob.y) * factor;
+      const px0 = Math.max(minX, Math.round(predNx - 9));
+      const px1 = Math.min(maxX - 1, Math.round(predNx + 9));
+      const py0 = Math.max(minY, Math.round(predNy - 9));
+      const py1 = Math.min(maxY - 1, Math.round(predNy + 9));
+      const gCurr = frames[fNext].gray;
+      const gPrev = frames[fNext - stride].gray;
+      const gNext = frames[fNext + stride].gray;
+      const minContrast = recoverDroppedArrival ? 11 : 14;
+      let cnt = 0, sx = 0, sy = 0, bx0 = px1, bx1 = px0, by0 = py1, by1 = py0;
+      for (let y = py0; y <= py1; y++) {
+        const row = y * procWidth;
+        for (let x = px0; x <= px1; x++) {
+          const idx = row + x;
+          const c = gCurr[idx], p = gPrev[idx], n = gNext[idx];
+          const hit =
+            lastNode.blob.polarity === 1
+              ? c >= 100 && c - p >= minContrast && c - n >= minContrast
+              : p >= 165 && n >= 165 && c - p <= -minContrast && c - n <= -minContrast;
+          if (hit) {
+            cnt++;
+            sx += x;
+            sy += y;
+            if (x < bx0) bx0 = x;
+            if (x > bx1) bx1 = x;
+            if (y < by0) by0 = y;
+            if (y > by1) by1 = y;
+          }
+        }
+      }
+      if (cnt >= 1 && cnt <= (recoverDroppedArrival ? 24 : 36)) {
+        const nx = sx / cnt;
+        const ny = sy / cnt;
+        const nbw = bx1 - bx0 + 1;
+        const nbh = by1 - by0 + 1;
+        const stepX = (lastNode.blob.x - prevNode.blob.x) / dfLast;
+        const stepY = (lastNode.blob.y - prevNode.blob.y) / dfLast;
+        const dotFwd = (nx - lastNode.blob.x) * stepX + (ny - lastNode.blob.y) * stepY;
+        const notGloveRecoil = Math.max(nbw, nbh) <= Math.max(lastNode.blob.w, lastNode.blob.h) * 1.8 + 2;
+        if (dotFwd > 0 && notGloveRecoil &&
+            Math.hypot(nx - predNx, ny - predNy) <= (recoverDroppedArrival ? 5.5 : 7.5)) {
+          extTrack.push({
+            frameIdx: fNext,
+            timestampMs: frames[fNext].timestampMs,
+            blob: {
+              x: nx,
+              y: ny,
+              w: nbw,
+              h: nbh,
+              area: cnt,
+              brightness: 160,
+              polarity: lastNode.blob.polarity,
+            },
+          });
+          break;
         }
       }
     }
-    if (cnt >= 1 && cnt <= 36) {
-      const nx = sx / cnt;
-      const ny = sy / cnt;
-      const nbw = bx1 - bx0 + 1;
-      const nbh = by1 - by0 + 1;
-      const stepX = (lastNode.blob.x - prevNode.blob.x) / dfLast;
-      const stepY = (lastNode.blob.y - prevNode.blob.y) / dfLast;
-      const dotFwd = (nx - lastNode.blob.x) * stepX + (ny - lastNode.blob.y) * stepY;
-      const notGloveRecoil = Math.max(nbw, nbh) <= Math.max(lastNode.blob.w, lastNode.blob.h) * 1.8 + 2;
-      if (dotFwd > 0 && notGloveRecoil && Math.hypot(nx - predNx, ny - predNy) <= 7.5) {
-        extTrack.push({
-          frameIdx: fNext,
-          timestampMs: frames[fNext].timestampMs,
-          blob: {
-            x: nx,
-            y: ny,
-            w: nbw,
-            h: nbh,
-            area: cnt,
-            brightness: 160,
-            polarity: lastNode.blob.polarity,
-          },
-        });
-      }
-    }
-  }
 
-  const sx = origWidth / procWidth;
-  const sy = origHeight / procHeight;
-  return extTrack.map((node) => ({
-    x: node.blob.x * sx,
-    y: node.blob.y * sy,
-    width: Math.max(4, node.blob.w * sx),
-    height: Math.max(4, node.blob.h * sy),
-    confidence: 0.82,
-    timestampMs: node.timestampMs,
-  }));
+    const sx = origWidth / procWidth;
+    const sy = origHeight / procHeight;
+    return extTrack.map((node) => ({
+      x: node.blob.x * sx,
+      y: node.blob.y * sy,
+      width: Math.max(4, node.blob.w * sx),
+      height: Math.max(4, node.blob.h * sy),
+      confidence: 0.82,
+      timestampMs: node.timestampMs,
+    }));
+  };
+  const primary = toDetections(bestTrack);
+  if (onAlternatives) {
+    const shortlisted = [bestTrack, ...alternatives.filter(({ track }) => !sameArrival(track, bestTrack))
+      .map(({ track }) => track)];
+    const additionalTracks: BallDetection[][] = [];
+    for (const track of shortlisted) {
+      const normal = track === bestTrack ? primary : toDetections(track);
+      const recovered = toDetections(track, true);
+      const normalEnd = normal[normal.length - 1];
+      const recoveredEnd = recovered[recovered.length - 1];
+      if (recoveredEnd.timestampMs > normalEnd.timestampMs) additionalTracks.push(recovered);
+      if (track !== bestTrack) additionalTracks.push(normal);
+    }
+    onAlternatives(additionalTracks);
+  }
+  return primary;
 }

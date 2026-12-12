@@ -14,6 +14,8 @@
 export const KP = {
   L_SHOULDER: 5,
   R_SHOULDER: 6,
+  L_ELBOW: 7,
+  R_ELBOW: 8,
   L_WRIST: 9,
   R_WRIST: 10,
   L_HIP: 11,
@@ -27,12 +29,124 @@ export const KP = {
 /** 17 個關鍵點，每點 [x, y, conf]（像素座標，y 向下） */
 export type PoseKeypoints = ReadonlyArray<readonly [number, number, number]>;
 
+/** Checks visible joints and limb segments without treating the entire pose bounding box as a person. */
+export function isForegroundPitcherEndpoint(
+  keypoints: PoseKeypoints | null,
+  x: number,
+  y: number,
+  videoHeight: number,
+): boolean {
+  const joint = (i: number) => {
+    const point = keypoints?.[i];
+    return point && point[2] >= 0.25 ? point : undefined;
+  };
+  const shoulder = joint(5) ?? joint(6);
+  const hip = joint(11) ?? joint(12);
+  if (!shoulder || !hip) return false;
+  const torso = Math.hypot(shoulder[0] - hip[0], shoulder[1] - hip[1]);
+  if (torso < videoHeight * 0.055) return false;
+  const near = (a: number, b: number, radius: number) => {
+    const p = joint(a), q = joint(b);
+    if (!p || !q) return false;
+    const dx = q[0] - p[0], dy = q[1] - p[1];
+    const u = Math.max(0, Math.min(1, ((x - p[0]) * dx + (y - p[1]) * dy) / Math.max(1, dx * dx + dy * dy)));
+    return Math.hypot(x - p[0] - u * dx, y - p[1] - u * dy) <= torso * radius;
+  };
+  return [0, 3, 4].some((index) => {
+    const point = joint(index);
+    return point && Math.hypot(x - point[0], y - point[1]) <= torso * 0.24;
+  }) || [[5,11],[6,12],[11,13],[12,14],[13,15],[14,16],[15,15],[16,16]]
+    .some(([a, b]) => near(a, b, 0.19));
+}
+
+export function isNearCatcherGlove(
+  keypoints: PoseKeypoints | null,
+  x: number,
+  y: number,
+  videoHeight: number,
+  wristRadius = 0.55,
+): boolean {
+  const visible = (index: number) => {
+    const point = keypoints?.[index];
+    return point && point[2] >= 0.25 ? point : undefined;
+  };
+  const shoulder = visible(KP.L_SHOULDER) ?? visible(KP.R_SHOULDER);
+  const hip = visible(KP.L_HIP) ?? visible(KP.R_HIP);
+  if (!shoulder || !hip) return false;
+  const torso = Math.hypot(shoulder[0] - hip[0], shoulder[1] - hip[1]);
+  if (torso < videoHeight * 0.055) return false;
+
+  return [KP.L_WRIST, KP.R_WRIST].some((index) => {
+    const wrist = visible(index);
+    return wrist && Math.hypot(wrist[0] - x, wrist[1] - y) <= torso * wristRadius;
+  });
+}
+
+/** The ball separates from the fingertips, which lie beyond the wrist keypoint. */
+export function isNearPitcherRelease(
+  keypoints: PoseKeypoints | null, x: number, y: number, videoHeight: number,
+): boolean {
+  if (!keypoints) return false;
+  if (isNearCatcherGlove(keypoints, x, y, videoHeight, 0.24)) return true;
+
+  return [[KP.L_ELBOW, KP.L_WRIST], [KP.R_ELBOW, KP.R_WRIST]].some(([elbowIndex, wristIndex]) => {
+    const elbow = keypoints[elbowIndex];
+    const wrist = keypoints[wristIndex];
+    if (!elbow || !wrist || elbow[2] < 0.4 || wrist[2] < 0.4) return false;
+    const dx = wrist[0] - elbow[0];
+    const dy = wrist[1] - elbow[1];
+    const forearm = Math.hypot(dx, dy);
+    if (forearm < 4) return false;
+    const along = Math.max(0, Math.min(0.7, ((x - wrist[0]) * dx + (y - wrist[1]) * dy) / (forearm * forearm)));
+    const tolerance = Math.min(videoHeight * 0.024, Math.max(6, forearm * 0.42));
+    return Math.hypot(x - wrist[0] - along * dx, y - wrist[1] - along * dy) <= tolerance;
+  });
+}
+
+export function isOutsideForegroundPlayer(keypoints: PoseKeypoints | null, x: number, y: number): boolean {
+  const visible = keypoints?.filter((point) => point[2] >= 0.25) ?? [];
+  if (visible.length < 4) return false;
+  const xs = visible.map((point) => point[0]);
+  const ys = visible.map((point) => point[1]);
+  const left = Math.min(...xs);
+  const right = Math.max(...xs);
+  const top = Math.min(...ys);
+  const bottom = Math.max(...ys);
+  // Use the visible full pose even when a bent pitcher has little projected torso height.
+  const padding = Math.max(right - left, bottom - top) * 0.13;
+  return x < left - padding || x > right + padding || y < top - padding || y > bottom + padding;
+}
+
+export function isDistantPitcherPose(
+  candidate: PoseKeypoints | null, foreground: PoseKeypoints | null, videoHeight: number,
+): candidate is PoseKeypoints {
+  const torso = (points: PoseKeypoints | null) => {
+    const shoulder = [points?.[5], points?.[6]].find((point) => point && point[2] >= 0.35);
+    const hip = [points?.[11], points?.[12]].find((point) => point && point[2] >= 0.35);
+    return shoulder && hip ? Math.hypot(shoulder[0] - hip[0], shoulder[1] - hip[1]) : 0;
+  };
+  const distantSize = torso(candidate);
+  const foregroundSize = torso(foreground);
+  return distantSize >= videoHeight * 0.015 && distantSize <= videoHeight * 0.14 &&
+    (foregroundSize < videoHeight * 0.085 || distantSize <= foregroundSize * 0.68);
+}
+
 export interface PoseReleaseEvent {
   releaseMs: number;
   throwingHand: 'R' | 'L';
   score: number;
   wristX?: number;
   wristY?: number;
+}
+
+export function matchesDistantPitcherRelease(
+  events: readonly PoseReleaseEvent[], timestampMs: number, x: number, y: number, shortSide: number,
+): boolean {
+  return events.some((event) =>
+    timestampMs >= event.releaseMs - 100 && timestampMs <= event.releaseMs + 150 &&
+    event.wristX !== undefined && event.wristY !== undefined &&
+    Math.hypot(event.wristX - x, event.wristY - y) <= shortSide * 0.11,
+  );
 }
 
 export interface PitcherExclusionSnapshot {
@@ -51,6 +165,8 @@ interface Sample {
   rAbove: number;
   lAbove: number;
   kneeLift: number;
+  rightWrist?: PoseKeypoints[number];
+  leftWrist?: PoseKeypoints[number];
 }
 
 const MIN_CONF = 0.25;
@@ -105,6 +221,23 @@ export class PitcherPoseGate {
         ),
     );
     return kept.length > 0 ? kept : base;
+  }
+
+  /** Suggest buffered frames to inspect when inference is too sparse for a full windup. */
+  findBufferedReleaseHint(afterMs: number, beforeMs: number): number | undefined {
+    const score = (sample: Sample) => Math.max(
+      sample.rAbove >= -0.25 ? sample.rSpeed : 0,
+      sample.lAbove >= -0.25 ? sample.lSpeed : 0,
+    );
+    return this.samples.find((sample, index) => {
+      if (sample.ts <= afterMs || sample.ts > beforeMs || index === 0 || index + 1 >= this.samples.length ||
+          !sample.personSeen || score(sample) < 1.65) return false;
+      const previous = this.samples[index - 1];
+      const next = this.samples[index + 1];
+      return sample.ts - previous.ts <= 650 && next.ts - sample.ts <= 650 &&
+        score(sample) >= score(previous) && score(sample) > score(next) &&
+        (sample.kneeLift >= 0.35 || previous.kneeLift >= 0.35 || score(previous) >= 0.8);
+    })?.ts;
   }
 
   /**
@@ -270,7 +403,11 @@ export class PitcherPoseGate {
       throwingWrist: ok(wIdx) ? { x: kp[wIdx][0], y: kp[wIdx][1], torso } : undefined,
       gloveWrist: ok(gIdx) ? { x: kp[gIdx][0], y: kp[gIdx][1], torso } : undefined,
     };
-    this.samples.push({ ts, personSeen: true, rSpeed, lSpeed, rAbove, lAbove, kneeLift });
+    this.samples.push({
+      ts, personSeen: true, rSpeed, lSpeed, rAbove, lAbove, kneeLift,
+      rightWrist: ok(KP.R_WRIST) ? kp[KP.R_WRIST] : undefined,
+      leftWrist: ok(KP.L_WRIST) ? kp[KP.L_WRIST] : undefined,
+    });
     return this.trimAndDetect();
   }
 
@@ -320,12 +457,13 @@ export class PitcherPoseGate {
     }
     if (windup < PitcherPoseGate.MIN_WINDUP_SAMPLES) return null;
 
+    const wrist = useR ? this.samples[c].rightWrist : this.samples[c].leftWrist;
     const ev: PoseReleaseEvent = {
       releaseMs: peakTs,
       throwingHand: useR ? 'R' : 'L',
       score: sc,
-      wristX: this.lastHand?.wx,
-      wristY: this.lastHand?.wy,
+      wristX: wrist?.[0],
+      wristY: wrist?.[1],
     };
 
     const lastRel = this.releases[this.releases.length - 1];
@@ -352,8 +490,17 @@ export function parsePitcherPose(
   anchors: number,
   map: { padX: number; padY: number; scale: number; origW: number; origH: number },
   minConf = 0.3,
+  distantPitcher = false,
 ): PoseKeypoints | null {
   const { padX, padY, scale, origW, origH } = map;
+  let foregroundHeight = 0;
+  if (distantPitcher) {
+    for (let i = 0; i < anchors; i++) {
+      if (data[4 * anchors + i] >= minConf) {
+        foregroundHeight = Math.max(foregroundHeight, data[3 * anchors + i] / scale);
+      }
+    }
+  }
   let bestIdx = -1;
   let bestScore = -1;
   for (let i = 0; i < anchors; i++) {
@@ -363,7 +510,9 @@ export function parsePitcherPose(
     const bh = data[3 * anchors + i] / scale;
     const cx = (data[i] - padX) / scale;
     const cy = (data[anchors + i] - padY) / scale;
-    if (bh / origH < 0.16 || cy / origH < 0.15 || cy / origH > 0.9) continue;
+    if (bh / origH < (distantPitcher ? 0.065 : 0.16) || cy / origH < 0.15 || cy / origH > 0.9) continue;
+    if (distantPitcher && (bh > foregroundHeight * 0.65 || cy / origH > 0.67 ||
+        cx / origW < 0.2 || cx / origW > 0.8)) continue;
     const centerBias = Math.max(0.2, 1 - Math.abs(cx / origW - 0.48) * 1.4);
     const s = ((bw * bh) / (origW * origH)) * centerBias * conf;
     if (s > bestScore) {

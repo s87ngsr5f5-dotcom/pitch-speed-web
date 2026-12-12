@@ -1,5 +1,6 @@
+import { computeRealPitchFromDetections } from '../data/smartScoutDefaultSessions';
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_TUNNEL_CONFIGS, estimateAutomaticPitchFlight, estimatePitchFlight } from './smartScoutEngine';
+import { bracketGloveContact, clipAtGloveEntry, DEFAULT_TUNNEL_CONFIGS, estimateAutomaticPitchFlight, estimatePitchFlight } from './smartScoutEngine';
 
 const cameraAngle = 'behind_pitcher' as const;
 const { releaseBox, strikeZoneBox } = DEFAULT_TUNNEL_CONFIGS[cameraAngle];
@@ -16,6 +17,55 @@ const detections = Array.from({ length: 11 }, (_, index) => {
     confidence: 0.8,
     timestampMs: 3100 + index * 40,
   };
+});
+
+it('brackets contact across a missed frame when the glove returns a larger blob', () => {
+  const track = detections.map((point, i) => ({
+    ...point, x: i, width: 4, height: 4, timestampMs: i * 33,
+  }));
+  track[9] = { ...track[9], width: 7, timestampMs: 325 };
+  track[10] = { ...track[10], width: 11, height: 10, timestampMs: 365 };
+  const result = bracketGloveContact(track, 365, (point) => point.x >= 8);
+  expect(result).toHaveLength(9);
+  expect(result?.at(-1)).toMatchObject({ x: 8, width: 4, timestampMs: 294.5 });
+  expect(bracketGloveContact(track, 365, () => false)).toBeUndefined();
+  expect(track[8].timestampMs).toBe(264);
+});
+
+it('bounds an occluded glove entry by the next captured frame rather than a late glove sample', () => {
+  const track = detections.slice(0, 10).map((point, index) => ({
+    ...point, x: index, timestampMs: index * 32,
+  }));
+  track[9] = { ...track[9], timestampMs: 366 };
+  const clipped = clipAtGloveEntry(track, 366, [224, 256, 291, 323, 366], (point) => point.x >= 8);
+  expect(clipped?.at(-1)).toMatchObject({ x: 8, timestampMs: 273.5 });
+  expect(clipAtGloveEntry(track, 366, [224, 256, 366], (point) => point.x >= 8)?.at(-1)?.timestampMs).toBe(256);
+});
+
+it('stops a smooth flight before a same-size blob moves with the glove', () => {
+  const track = detections.map((point, index) => ({
+    ...point, x: 300 + index * 3.2, y: index < 9 ? 420 + index * 1.9 : 434.7,
+    width: 4, height: 4, timestampMs: index * 33,
+  }));
+  const nearWrist = (point: (typeof track)[number], radius: number) =>
+    point.x >= track[8].x && radius >= 0.55;
+  const times = track.map((point) => point.timestampMs);
+  expect(clipAtGloveEntry(track, 330, times, nearWrist)).toEqual(track.slice(0, 9));
+  expect(clipAtGloveEntry(track, 330, times, () => false)).toBeUndefined();
+  const straight = track.map((point, index) => ({ ...point, y: 420 + index * 1.9 }));
+  expect(clipAtGloveEntry(straight, 330, times, nearWrist)).toBeUndefined();
+});
+
+it('keeps contact consistent when the first glove observation is missing', () => {
+  const incoming = detections.slice(0, 9).map((point, index) => ({
+    ...point, x: 300 + index * 3, y: 420 + index * 2,
+    width: 4, height: 4, timestampMs: index * 33,
+  }));
+  const atGlove = { ...incoming[8], x: 328, y: 438, timestampMs: 330 };
+  const times = [...incoming.map((point) => point.timestampMs), 297, 330];
+  const nearWrist = (point: typeof atGlove, radius: number) => point.x >= 328 && radius >= 0.75;
+  expect(clipAtGloveEntry([...incoming, atGlove], 330, times, nearWrist)).toEqual(incoming);
+  expect(clipAtGloveEntry([...incoming, { ...atGlove, x: 330, y: 440 }], 330, times, nearWrist)).toBeUndefined();
 });
 
 function estimate(samples = detections) {
@@ -64,6 +114,13 @@ describe('automatic endpoints', () => {
     expect(auto([held, ...flight, ...stopped])).toMatchObject({ flightTimeMs: 400, speedKmh: 157.3 });
   });
 
+  it('does not finalize from apparent stopping frames while capture is still open', () => {
+    expect(estimateAutomaticPitchFlight({
+      detections: [held, ...flight, ...stopped],
+      videoWidth, videoHeight, cameraAngle, distanceMeters: 18.44, isFinalized: false,
+    })).toBeNull();
+  });
+
   it('does not treat a ball disappearing or a late first detection as catch or release', () => {
     expect(auto([held, ...flight])).toBeNull();
     expect(auto([...flight, ...stopped])).toBeNull();
@@ -78,10 +135,95 @@ describe('automatic endpoints', () => {
     expect(estimateAutomaticPitchFlight({ ...input, isFinalized: true })).toMatchObject({ flightTimeMs: 400 });
   });
 
+  it('keeps observed endpoint times when temporal tracking skips an interior frame', () => {
+    const samples = flight.map((sample, index) => ({
+      ...sample, timestampMs: sample.timestampMs + (index === 0 ? 0 : 40), width: 11 - index * 0.65, height: 11 - index * 0.65,
+    })).filter((_, index) => index !== 1);
+    const input = { detections: samples, videoWidth, videoHeight, cameraAngle, distanceMeters: 18.44 };
+    expect(estimateAutomaticPitchFlight(input)).toMatchObject({ flightTimeMs: 406.6 });
+    expect(estimateAutomaticPitchFlight({ ...input, adjustForSparseDetections: false }))
+      .toMatchObject({ flightTimeMs: 440 });
+  });
+
+  it('compares projected speeds at contact using the two actual frame intervals', () => {
+    const samples = flight.map((sample, index) => {
+      const elapsed = index === flight.length - 1 ? 420 : index * (400 / 9);
+      return { ...sample, x: 220 + elapsed * 0.32, y: 200 + elapsed * 0.32,
+        timestampMs: elapsed, width: 14 - index * 0.72, height: 14 - index * 0.72 };
+    });
+    expect(auto(samples)).toMatchObject({ flightTimeMs: 420 });
+
+    const lastSample = samples[samples.length - 1];
+    const slowed = { ...lastSample, x: lastSample.x - 3.2, y: lastSample.y - 3.2 };
+    const slowedTrack = [...samples.slice(0, -1), slowed];
+    const result = auto(slowedTrack);
+    expect(result?.flightTimeMs).toBe(413.5);
+    expect(result?.flightStartMs).toBe(0);
+    expect(result?.flightEndMs).toBeCloseTo(413.5, 5);
+    const pitch = computeRealPitchFromDetections({
+      detections: slowedTrack, videoWidth, videoHeight, cameraAngle,
+      distanceMeters: 18.44, discipline: 'pitching',
+    });
+    expect(pitch?.measurement?.catchTimestampMs).toBe(420);
+    expect(pitch?.measurement?.flightEndMs).toBeCloseTo(413.5, 5);
+  });
+
+  it('rejects a near-static track that gets its flight span from a jump at the end', () => {
+    const falseTrack = flight.map((sample, index) => ({
+      ...sample,
+      x: 320 + index + (index === flight.length - 1 ? 38 : 0),
+      y: 380,
+      width: index === flight.length - 1 ? 13 : 8,
+      height: index === flight.length - 1 ? 13 : 8,
+    }));
+    expect(auto(falseTrack)).toBeNull();
+  });
+
+  it('requires an approaching ball for the catcher-side view', () => {
+    const run = (growth: number) => estimateAutomaticPitchFlight({
+      detections: flight.map((sample, index) => ({
+        ...sample, width: 9 + growth * index, height: 9 + growth * index,
+      })),
+      videoWidth, videoHeight, cameraAngle: 'behind_catcher', distanceMeters: 18.44, isFinalized: true,
+    });
+    expect(run(-0.4)).toBeNull();
+    expect(run(0.5)).toMatchObject({ flightTimeMs: 400 });
+  });
+
   it('does not bridge missing frames or accept a ball stopping at the image edge', () => {
     expect(auto([held, ...flight.filter((_, i) => i < 3 || i > 6), ...stopped])).toBeNull();
     expect(auto([held, ...flight, ...stopped].map((sample, i, all) => ({
       ...sample, x: 300 + Math.min(Math.max(i - 1, 0), all.length - 4) * 69,
     })))).toBeNull();
   });
+});
+
+it('reports a slow high arc as a lob without a spin estimate', () => {
+  const samples = Array.from({ length: 19 }, (_, i) => {
+    const t = i / 18;
+    const size = 16 - 9 * t;
+    return { x: 220 + 450 * t, y: 400 - 400 * t * (1 - t),
+      timestampMs: i * 45, width: size, height: size, confidence: 0.9 };
+  });
+  const pitch = computeRealPitchFromDetections({
+    detections: samples, cameraAngle, videoWidth, videoHeight,
+    discipline: 'pitching', distanceMeters: 18.44, isFinalized: true,
+  });
+  expect(pitch?.pitchType).toBe('高拋球');
+  expect(pitch?.totalSpinRpm).toBeUndefined();
+  expect(pitch?.activeSpinRpm).toBeUndefined();
+});
+
+it('derives spin efficiency from the trajectory classification shown in the pitch record', () => {
+  const samples = Array.from({ length: 17 }, (_, index) => {
+    const t = index / 16;
+    return { x: 300 + 320 * t, y: 240 + 100 * t, timestampMs: index * 40,
+      width: 17 - 10 * t, height: 17 - 10 * t, confidence: 0.9 };
+  });
+  const pitch = computeRealPitchFromDetections({
+    detections: samples, cameraAngle, videoWidth, videoHeight,
+    discipline: 'pitching', distanceMeters: 18.44, isFinalized: true,
+  });
+  expect(pitch?.pitchType).toBe('四縫線快速球');
+  expect(pitch?.efficiencyPct).toBe(94);
 });

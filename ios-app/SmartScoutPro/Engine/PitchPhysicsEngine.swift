@@ -1,5 +1,4 @@
 import Foundation
-import AVFoundation
 import SwiftUI
 
 enum CameraAngleMode: String, CaseIterable, Identifiable {
@@ -24,6 +23,83 @@ struct BallDetectionSample: Identifiable {
     let confidence: Float
 }
 
+struct FlightCalibration {
+    let release: CGPoint
+    let arrival: CGPoint
+    let distance: Double
+    let angle: CameraAngleMode
+    var releaseHalfWidth: CGFloat { angle == .behindPitcher ? 0.14 : 0.06 }
+    var arrivalHalfWidth: CGFloat { angle == .behindPitcher ? 0.065 : 0.12 }
+
+    func measure(_ samples: [BallDetectionSample], videoSize: CGSize) -> CalibratedFlight? {
+        guard videoSize.width > 0, videoSize.height > 0, distance.isFinite, distance > 0, samples.count >= 2 else { return nil }
+        let dx = arrival.x - release.x, dy = arrival.y - release.y
+        let lengthSquared = dx * dx + dy * dy
+        guard lengthSquared >= 0.0025 else { return nil }
+        let points = samples.map { CGPoint(x: $0.x / videoSize.width, y: $0.y / videoSize.height) }
+        let positions = points.map { (($0.x - release.x) * dx + ($0.y - release.y) * dy) / lengthSquared }
+        let times = samples.map(\.timestampMs)
+        let releaseHalfHeight: CGFloat = angle == .behindPitcher ? 0.17 : 0.09
+        let arrivalHalfHeight: CGFloat = angle == .behindPitcher ? 0.105 : 0.19
+
+        func inside(_ index: Int, target: CGPoint, halfWidth: CGFloat, halfHeight: CGFloat) -> Bool {
+            abs(points[index].x - target.x) <= halfWidth && abs(points[index].y - target.y) <= halfHeight
+        }
+
+        func crossing(_ index: Int, progress: CGFloat, target: CGPoint, halfWidth: CGFloat, halfHeight: CGFloat) -> Double {
+            let before = times[index - 1], after = times[index]
+            let near = (max(0, index - 3)..<min(samples.count, index + 3)).filter {
+                times[$0] >= before - 70 && times[$0] <= after + 70 &&
+                    inside($0, target: target, halfWidth: halfWidth, halfHeight: halfHeight)
+            }
+            var crossings: [Double] = []
+            for left in near where positions[left] < progress {
+                for right in near where positions[right] >= progress {
+                    let gap = times[right] - times[left]
+                    if gap > 0 && gap <= 135 {
+                        crossings.append(times[left] + gap * Double((progress - positions[left]) / (positions[right] - positions[left])))
+                    }
+                }
+            }
+            crossings.sort()
+            guard !crossings.isEmpty else { return (before + after) / 2 }
+            let estimate = (crossings[(crossings.count - 1) / 2] + crossings[crossings.count / 2]) / 2
+            return max(before, min(after, estimate))
+        }
+
+        var start: (before: Double, after: Double, estimate: Double)?
+        for index in 1..<samples.count {
+            let before = index - 1
+            let gap = times[index] - times[before]
+            guard gap > 0 && gap <= 100 else { continue }
+            if positions[before] < 0, positions[index] >= 0,
+               inside(before, target: release, halfWidth: releaseHalfWidth, halfHeight: releaseHalfHeight),
+               inside(index, target: release, halfWidth: releaseHalfWidth, halfHeight: releaseHalfHeight) {
+                start = (times[before], times[index], crossing(index, progress: 0, target: release, halfWidth: releaseHalfWidth, halfHeight: releaseHalfHeight))
+            }
+            guard let start, positions[before] < 1, positions[index] >= 1,
+                  inside(before, target: arrival, halfWidth: arrivalHalfWidth, halfHeight: arrivalHalfHeight),
+                  inside(index, target: arrival, halfWidth: arrivalHalfWidth, halfHeight: arrivalHalfHeight) else { continue }
+            let shortest = times[before] - start.after
+            let longest = times[index] - start.before
+            guard shortest >= 120, longest <= 1600 else { continue }
+            let end = crossing(index, progress: 1, target: arrival, halfWidth: arrivalHalfWidth, halfHeight: arrivalHalfHeight)
+            return CalibratedFlight(averageKmh: distance * 3600 / (end - start.estimate),
+                                    minKmh: distance * 3600 / longest, maxKmh: distance * 3600 / shortest,
+                                    releaseMs: start.estimate, arrivalMs: end)
+        }
+        return nil
+    }
+}
+
+struct CalibratedFlight {
+    let averageKmh: Double
+    let minKmh: Double
+    let maxKmh: Double
+    let releaseMs: Double
+    let arrivalMs: Double
+}
+
 struct RibbonPathData {
     let startX: CGFloat
     let startY: CGFloat
@@ -35,20 +111,24 @@ struct RibbonPathData {
 
 struct MeasuredPitch: Identifiable {
     let id = UUID()
-    let pitchNumber: Int
+    var pitchNumber: Int
     let timestamp: Date
     let speedKmh: Double
     let plateSpeedKmh: Double
     let pitchType: String
     let verticalBreakCm: Double
     let horizontalBreakCm: Double
-    let totalSpinRpm: Int
-    let activeSpinRpm: Int
-    let efficiencyPct: Int
-    let spinDirection: String
-    let gyroDegree: Int
+    let totalSpinRpm: Int?
+    let activeSpinRpm: Int?
+    let efficiencyPct: Int?
+    let spinDirection: String?
+    let gyroDegree: Int?
     let isStrike: Bool
     let flightTimeMs: Double
+    let releaseTimestampMs: Double
+    let catchTimestampMs: Double
+    let flightStartMs: Double
+    let flightEndMs: Double
     let detectionCount: Int
     let cameraAngle: CameraAngleMode
     let ribbon: RibbonPathData
@@ -70,18 +150,6 @@ struct MeasuredPitch: Identifiable {
 
 final class PitchPhysicsEngine {
     static let maxSampleGapMs: Double = 145.0
-    private let synthesizer = AVSpeechSynthesizer()
-
-    func speakPitch(_ pitch: MeasuredPitch) {
-        let speedRounded = Int(pitch.speedKmh.rounded())
-        let utterance = AVSpeechUtterance(string: "\(speedRounded) 公里，\(pitch.pitchType)")
-        utterance.voice = AVSpeechSynthesisVoice(language: "zh-TW")
-        utterance.rate = 0.54
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
-        }
-        synthesizer.speak(utterance)
-    }
 
     func cleanAndSmooth(_ track: [BallDetectionSample], videoWidth: CGFloat) -> [BallDetectionSample] {
         guard track.count >= 4 else { return track }
@@ -120,13 +188,23 @@ final class PitchPhysicsEngine {
     }
 
     private func spinAxisToClock(_ deg: Double) -> String {
-        let norm = deg.truncatingRemainder(dividingBy: 360.0)
-        let pos = norm < 0 ? norm + 360.0 : norm
-        let totalMins = Int(((pos / 360.0) * 720.0).rounded()) % 720
-        var hh = totalMins / 60
-        let mm = ((totalMins % 60) / 15) * 15
-        if hh == 0 { hh = 12 }
-        return String(format: "%d:%02d", hh, mm)
+        let norm = deg.truncatingRemainder(dividingBy: 360)
+        let positive = norm < 0 ? norm + 360 : norm
+        let minutes = Int((positive * 2).rounded())
+        let quarterHours = Int((Double(minutes) / 15).rounded()) % 48
+        let hours = quarterHours / 4
+        return String(format: "%02d:%02d", hours == 0 ? 12 : hours, (quarterHours % 4) * 15)
+    }
+
+    private func hasIsolatedEndpointJump(_ track: [BallDetectionSample], shortSide: CGFloat) -> Bool {
+        guard track.count >= 8 else { return false }
+        let steps = zip(track, track.dropFirst()).map { a, b in
+            hypot(b.x - a.x, b.y - a.y)
+        }
+        guard let largest = steps.max(), largest >= shortSide * 0.018,
+              steps.first == largest || steps.last == largest else { return false }
+        let still = steps.filter { $0 <= max(2, shortSide * 0.004) }.count
+        return still >= steps.count - 2
     }
 
     func finalizePitch(
@@ -135,7 +213,8 @@ final class PitchPhysicsEngine {
         videoHeight: CGFloat,
         cameraAngle: CameraAngleMode,
         distanceMeters: Double,
-        pitchNumber: Int
+        pitchNumber: Int,
+        adjustForSparseDetections: Bool = true
     ) -> MeasuredPitch? {
         guard detections.count >= 5, videoWidth > 0, videoHeight > 0 else { return nil }
         let flightDistance = max(5.0, distanceMeters - 1.75)
@@ -163,6 +242,8 @@ final class PitchPhysicsEngine {
         // Find longest finalized valid flight segment
         var bestTrack: [BallDetectionSample]?
         var bestFlightMs: Double = 0
+        var flightStartMs: Double?
+        var flightEndMs: Double?
         var bestSpeed: Double = 0
 
         var segStart = 0
@@ -212,27 +293,39 @@ final class PitchPhysicsEngine {
                         if d > arcSpan { arcSpan = d }
                     }
                     let isDepth = sizeRatio >= 1.32 && arcSpan >= 0.014
+                    let earlyAverage = earlySzs.reduce(0, +) / CGFloat(earlySzs.count)
+                    let lateAverage = lateSzs.reduce(0, +) / CGFloat(lateSzs.count)
+                    let isApproaching = cameraAngle != .behindCatcher || lateAverage >= earlyAverage * 1.12
                     let isOblique = sizeRatio >= 1.12 && span >= 0.12
-                    let relPad = (s == segStart && steps[s].dt > 45) ? 33.37 : 0.0
-                    let catPad = (e == segEnd && steps[e - 1].dt > 45 && sizeRatio >= 1.50) ? 33.37 : 0.0
+                    let relPad = (adjustForSparseDetections && s == segStart && steps[s].dt > 45) ? 33.37 : 0.0
+                    let catPad = (adjustForSparseDetections && e == segEnd && steps[e - 1].dt > 45 && sizeRatio >= 1.50) ? 33.37 : 0.0
                     // 亞幀進手套端點修正：扣除最後一幀球已落入捕手手套的死時間
                     var subCatchTrim = 0.0
                     if e - s >= 3 {
                         let dLast = Double(hypot(detections[e].x - detections[e - 1].x, detections[e].y - detections[e - 1].y))
                         let dPrev = Double(hypot(detections[e - 1].x - detections[e - 2].x, detections[e - 1].y - detections[e - 2].y))
                         let dtLast = detections[e].timestampMs - detections[e - 1].timestampMs
-                        if dPrev > 1.0 && dLast < dPrev * 0.85 && dtLast > 0 && dtLast <= 50.0 {
-                            subCatchTrim = dtLast * max(0.0, 1.0 - dLast / dPrev) * 0.65
+                        let dtPrev = detections[e - 1].timestampMs - detections[e - 2].timestampMs
+                        if dPrev > 1.0 && dtPrev > 0 && dtLast > 0 && dtLast <= 50.0 {
+                            let speedRatio = (dLast / dtLast) / (dPrev / dtPrev)
+                            if speedRatio < 0.85 {
+                                subCatchTrim = dtLast * (1.0 - speedRatio) * 0.65
+                            }
                         }
                     }
                     let flightMs = lastDet.timestampMs - firstDet.timestampMs - relPad - catPad - subCatchTrim
                     if flightMs >= 320 && flightMs <= 920 {
                         let spd = (flightDistance * 3600.0) / flightMs / 0.955
-                        if (isDepth || isOblique) && spd >= 45 && spd <= 166 {
-                            bestTrack = Array(detections[s...e])
-                            bestFlightMs = (flightMs * 10).rounded() / 10
-                            bestSpeed = (spd * 10).rounded() / 10
-                            break
+                        if isApproaching && (isDepth || isOblique) && spd >= 45 && spd <= 166 {
+                            let trial = Array(detections[s...e])
+                            if !hasIsolatedEndpointJump(trial, shortSide: min(videoWidth, videoHeight)) {
+                                bestTrack = trial
+                                bestFlightMs = (flightMs * 10).rounded() / 10
+                                flightStartMs = firstDet.timestampMs + relPad
+                                flightEndMs = lastDet.timestampMs - catPad - subCatchTrim
+                                bestSpeed = (spd * 10).rounded() / 10
+                                break
+                            }
                         }
                     }
                 }
@@ -261,9 +354,11 @@ final class PitchPhysicsEngine {
                 }
                 let forwardRatio = Double(forwardSteps) / Double(max(1, cleaned.count - 1))
                 if flightMs >= 360 && flightMs <= 880 &&
+                    (cameraAngle != .behindCatcher || eSz >= sSz * 1.12) &&
                     sizeRatio >= 1.28 &&
                     fSpan >= min(videoWidth, videoHeight) * 0.04 &&
-                    forwardRatio >= 0.72 {
+                    forwardRatio >= 0.72 &&
+                    !hasIsolatedEndpointJump(cleaned, shortSide: min(videoWidth, videoHeight)) {
                     let spd = (flightDistance * 3600.0) / flightMs / 0.955
                     if spd >= 45 && spd <= 166 {
                         bestTrack = cleaned
@@ -275,6 +370,8 @@ final class PitchPhysicsEngine {
         }
 
         guard let rawTrack = bestTrack else { return nil }
+        let startMs = flightStartMs ?? rawTrack[0].timestampMs
+        let endMs = flightEndMs ?? rawTrack[rawTrack.count - 1].timestampMs
         let track = cleanAndSmooth(rawTrack, videoWidth: videoWidth)
         let first = track.first!
         let last = track.last!
@@ -284,6 +381,7 @@ final class PitchPhysicsEngine {
         let chordLen2 = chordDx * chordDx + chordDy * chordDy
         var midX = track[track.count / 2].x
         var midY = track[track.count / 2].y
+        var midTimestampMs = track[track.count / 2].timestampMs
         if chordLen2 >= 16.0 {
             let projs = track.map { (($0.x - first.x) * chordDx + ($0.y - first.y) * chordDy) / chordLen2 }
             var foundInterp = false
@@ -293,6 +391,7 @@ final class PitchPhysicsEngine {
                     let alpha = max(0, min(1, (0.5 - projs[i]) / denom))
                     midX = track[i].x + (track[i + 1].x - track[i].x) * alpha
                     midY = track[i].y + (track[i + 1].y - track[i].y) * alpha
+                    midTimestampMs = track[i].timestampMs + (track[i + 1].timestampMs - track[i].timestampMs) * Double(alpha)
                     foundInterp = true
                     break
                 }
@@ -306,6 +405,7 @@ final class PitchPhysicsEngine {
                 }
                 midX = track[bestI].x
                 midY = track[bestI].y
+                midTimestampMs = track[bestI].timestampMs
             }
         }
 
@@ -322,10 +422,13 @@ final class PitchPhysicsEngine {
         let pxToCm = 86.0 / max(110.0, Double(videoWidth) * 0.2)
         let signX: Double = behindPitcher ? -1.0 : 1.0
         let rawHb = Double(midX - lineMidX) * pxToCm * signX * 1.8
-        let flightSec = bestFlightMs / 1000.0
+        let flightSec = (endMs - startMs) / 1000.0
         let gravitySagCm = 0.125 * 981.0 * flightSec * flightSec
         let observedArcCm = Double(lineMidY - midY) * pxToCm * 1.6
-        let rawVb = (gravitySagCm - observedArcCm) * 1.35 + 18.0
+        let t = max(0, min(1, (midTimestampMs - startMs) / max(1, endMs - startMs)))
+        let gravityAtMidpoint = gravitySagCm * 4 * t * (1 - t)
+        let rawVb = (gravityAtMidpoint - observedArcCm) * 1.35 + 18.0
+        let isLob = bestSpeed < 112 && flightSec >= 0.57 && observedArcCm >= max(12, gravityAtMidpoint * 0.75)
 
         let hbCm = (max(-58.0, min(58.0, rawHb)) * 10).rounded() / 10
         let vbCm = (max(-58.0, min(68.0, rawVb)) * 10).rounded() / 10
@@ -333,15 +436,18 @@ final class PitchPhysicsEngine {
         let plateY = max(25.0, min(130.0, 76.0 - (Double(ey) - 0.50) * 120.0))
         let isStrike = abs(plateX) <= 21.6 && abs(plateY - 76.0) <= 30.0
 
+        let pitchType = isLob ? "高拋球" : classifyPitchType(speedKmh: bestSpeed, hbCm: hbCm, vbCm: vbCm)
+        let efficiencyByPitch = ["四縫線快速球": 94, "伸卡球": 89, "變速球": 86, "曲球": 79]
+        let effPct = efficiencyByPitch[pitchType] ?? 58
+        let efficiency = Double(effPct) / 100
         let totalBreak = hypot(hbCm, vbCm)
-        let activeSpin = max(900, min(3100, Int((620 + totalBreak * 32.0 + bestSpeed * 4.2).rounded())))
-        let effPct = max(32, min(98, Int((54 + min(42, totalBreak * 0.85)).rounded())))
-        let totalSpin = Int((Double(activeSpin) / (Double(effPct) / 100.0)).rounded())
-        let gyroDeg = Int((acos(max(-1.0, min(1.0, Double(effPct) / 100.0))) * 180.0 / .pi).rounded())
-        let axisDeg = (atan2(hbCm, vbCm) * 180.0 / .pi + 360.0).truncatingRemainder(dividingBy: 360.0)
-        let spinClock = spinAxisToClock(axisDeg)
+        let estActiveSpin = max(950, min(2750, totalBreak * 36 + bestSpeed * 5.2)).rounded()
+        let totalSpin = Int(max(1450, min(3150, estActiveSpin / efficiency)).rounded())
+        let activeSpin = Int((Double(totalSpin) * efficiency).rounded())
+        let gyroDeg = Int((acos(efficiency) * 180 / .pi).rounded())
+        let axisDeg = floor(atan2(vbCm, hbCm) * 180 / .pi + 0.5)
+        let spinClock = spinAxisToClock(90 - axisDeg)
         let plateSpeed = (bestSpeed * 0.916 * 10).rounded() / 10
-        let pitchType = classifyPitchType(speedKmh: bestSpeed, hbCm: hbCm, vbCm: vbCm)
 
         return MeasuredPitch(
             pitchNumber: pitchNumber,
@@ -351,13 +457,17 @@ final class PitchPhysicsEngine {
             pitchType: pitchType,
             verticalBreakCm: vbCm,
             horizontalBreakCm: hbCm,
-            totalSpinRpm: totalSpin,
-            activeSpinRpm: activeSpin,
-            efficiencyPct: effPct,
-            spinDirection: spinClock,
-            gyroDegree: gyroDeg,
+            totalSpinRpm: isLob ? nil : totalSpin,
+            activeSpinRpm: isLob ? nil : activeSpin,
+            efficiencyPct: isLob ? nil : effPct,
+            spinDirection: isLob ? nil : spinClock,
+            gyroDegree: isLob ? nil : gyroDeg,
             isStrike: isStrike,
             flightTimeMs: bestFlightMs,
+            releaseTimestampMs: first.timestampMs,
+            catchTimestampMs: last.timestampMs,
+            flightStartMs: startMs,
+            flightEndMs: endMs,
             detectionCount: track.count,
             cameraAngle: cameraAngle,
             ribbon: RibbonPathData(startX: sx, startY: sy, ctrlX: cx, ctrlY: cy, endX: ex, endY: ey)

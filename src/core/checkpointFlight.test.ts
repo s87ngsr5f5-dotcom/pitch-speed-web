@@ -20,3 +20,15 @@ it('requires nearby detections on both sides of the arrival checkpoint', () => {
     checkpoints, 100, 100, 15,
   )).toBeNull();
 });
+
+it('estimates crossing times from nearby points and preserves the measured time bounds', () => {
+  const result = measureCheckpointFlight(
+    [sample(16, 80), sample(19, 110), sample(23, 150),
+      sample(76, 590), sample(79, 620), sample(83, 660), sample(84, 670)],
+    checkpoints, 100, 100, 15,
+  );
+  expect(result).toMatchObject({ releaseTimestampMs: 120, arrivalTimestampMs: 630 });
+  expect(result?.averageKmh).toBeCloseTo(105.88, 2);
+  expect(result!.minKmh).toBeLessThan(result!.averageKmh);
+  expect(result!.maxKmh).toBeGreaterThan(result!.averageKmh);
+});

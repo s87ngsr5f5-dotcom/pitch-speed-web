@@ -1,3 +1,4 @@
+import CoreImage
 import CoreGraphics
 import CoreVideo
 import Foundation
@@ -13,6 +14,7 @@ import Vision
 ///  4. 測速只接受 [出手 − 70ms, 出手 + 1150ms] 內的球點。
 ///  5. 若最近 2 秒完全看不到投手（例如捕手後方遠距離），閘門自動放行，不擋測速。
 struct PoseReleaseEvent {
+    let wrist: CGPoint?
     let releaseMs: Double
     let throwingHand: String  // "R" / "L"
     let score: Double
@@ -35,9 +37,16 @@ final class PitcherPoseGate {
         let rAbove: Double
         let lAbove: Double
         let kneeLift: Double
+        let rightWrist: CGPoint?
+        let leftWrist: CGPoint?
     }
 
     private struct Joints {
+        var nose: CGPoint?
+        var rElbow: CGPoint?
+        var lElbow: CGPoint?
+        var rReleaseWrist: CGPoint?
+        var lReleaseWrist: CGPoint?
         var rWrist: CGPoint?
         var lWrist: CGPoint?
         var rShoulder: CGPoint?
@@ -71,6 +80,7 @@ final class PitcherPoseGate {
     private var lastJoints: Joints?
     private var lastJointsTs: Double = -1
     private var lastPoseTs: Double = -1_000_000
+    private var moundColumns: [CGFloat] = [0.37, 0.57, 0.17]
     private var lastPersonSeenTs: Double = -1_000_000
     private var lastPantsBox: PantsBox?
     private var lastHand: HandState?
@@ -89,6 +99,74 @@ final class PitcherPoseGate {
         guard x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2 else { return false }
         return trackCount < 3 || boxSize >= b.torso * 0.14
     }
+    struct CatcherGlove {
+        let wrists: [CGPoint]
+        let radius: CGFloat
+
+        func contains(_ point: CGPoint, wristRadius: CGFloat = 0.55) -> Bool {
+            wrists.contains { hypot($0.x - point.x, $0.y - point.y) <= radius * (wristRadius / 0.55) }
+        }
+    }
+
+    func catcherGlove(atMs ts: Double, frameHeight: CGFloat) -> CatcherGlove? {
+        guard abs(ts - lastJointsTs) <= 50, let joints = lastJoints else { return nil }
+        return makeCatcherGlove(joints: joints, frameHeight: frameHeight)
+    }
+
+    func catcherGlove(in image: CGImage, videoBounds: CGRect) -> CatcherGlove? {
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        guard (try? handler.perform([request])) != nil,
+              let person = pickPitcher(request.results ?? [], distantPitcher: false) else { return nil }
+        let joints = extractJoints(person, imgW: videoBounds.width, imgH: videoBounds.height, origin: videoBounds.origin)
+        return makeCatcherGlove(joints: joints, frameHeight: videoBounds.height)
+    }
+
+    private func makeCatcherGlove(joints: Joints, frameHeight: CGFloat) -> CatcherGlove? {
+        guard let shoulder = joints.lShoulder ?? joints.rShoulder,
+              let hip = joints.lHip ?? joints.rHip else { return nil }
+        let torso = hypot(shoulder.x - hip.x, shoulder.y - hip.y)
+        let wrists = [joints.lWrist, joints.rWrist].compactMap { $0 }
+        guard torso >= frameHeight * 0.055, !wrists.isEmpty else { return nil }
+        return CatcherGlove(wrists: wrists, radius: torso * 0.55)
+    }
+
+    func temporalExclusion(atMs ts: Double) -> TemporalBallTracker.Exclusion? {
+        guard abs(ts - lastJointsTs) <= 350, let joints = lastJoints else { return nil }
+        let points = [joints.nose, joints.rShoulder, joints.lShoulder, joints.rHip, joints.lHip,
+                      joints.rKnee, joints.lKnee, joints.rAnkle, joints.lAnkle].compactMap { $0 }
+        let body: CGRect?
+        if points.count >= 4, let left = points.map({ $0.x }).min(), let right = points.map({ $0.x }).max(),
+           let top = points.map({ $0.y }).min(), let bottom = points.map({ $0.y }).max() {
+            let pad = max(12, (bottom - top) * 0.055)
+            body = CGRect(x: left - pad, y: top - pad, width: right - left + 2 * pad,
+                          height: bottom - top + 2 * pad)
+        } else { body = nil }
+        var held: CGRect?
+        if let hand = lastHand, isBallStillInHand(x: hand.wx, y: hand.wy, atMs: ts) {
+            let radius = hand.torso * 0.24
+            held = CGRect(x: hand.wx - radius, y: hand.wy - radius, width: 2 * radius, height: 2 * radius)
+        }
+        let visible = points + [joints.rWrist, joints.lWrist].compactMap { $0 }
+        let foreground: CGRect?
+        if visible.count >= 4, let left = visible.map({ $0.x }).min(), let right = visible.map({ $0.x }).max(),
+           let top = visible.map({ $0.y }).min(), let bottom = visible.map({ $0.y }).max() {
+            let pad = max(right - left, bottom - top) * 0.13
+            foreground = CGRect(x: left - pad, y: top - pad, width: right - left + 2 * pad,
+                                height: bottom - top + 2 * pad)
+        } else { foreground = nil }
+        let releaseArms: [TemporalBallTracker.ReleaseArm] = abs(ts - lastJointsTs) <= 45
+            ? [(joints.rElbow, joints.rReleaseWrist), (joints.lElbow, joints.lReleaseWrist)].compactMap { pair in
+                guard let elbow = pair.0, let wrist = pair.1 else { return nil }
+                return TemporalBallTracker.ReleaseArm(elbow: elbow, wrist: wrist)
+            }
+            : []
+        let shouldersY = Self.midY(joints.lShoulder, joints.rShoulder)
+        let hipsY = Self.midY(joints.lHip, joints.rHip)
+        let headRadius = shouldersY.flatMap { shoulder in hipsY.map { abs($0 - shoulder) * 0.3 } } ?? 0
+        return TemporalBallTracker.Exclusion(body: body, heldBall: held, foreground: foreground,
+                                             releaseArms: releaseArms, head: joints.nose, headRadius: headRadius)
+    }
+
     private let request = VNDetectHumanBodyPoseRequest()
 
     func reset() {
@@ -97,13 +175,14 @@ final class PitcherPoseGate {
         lastJoints = nil
         lastJointsTs = -1
         lastPoseTs = -1_000_000
+        moundColumns = [0.37, 0.57, 0.17]
         lastPersonSeenTs = -1_000_000
         lastPantsBox = nil
         lastHand = nil
     }
 
     /// 每一幀呼叫；內部自動節流到 ~33Hz。
-    func process(pixelBuffer: CVPixelBuffer, timestampMs: Double, orientation: CGImagePropertyOrientation = .up) {
+    func process(pixelBuffer: CVPixelBuffer, timestampMs: Double, orientation: CGImagePropertyOrientation = .up, distantPitcher: Bool = false) {
         if timestampMs - lastPoseTs < Self.poseIntervalMs { return }
         lastPoseTs = timestampMs
 
@@ -115,14 +194,40 @@ final class PitcherPoseGate {
         let imgH = rotated ? bufW : bufH
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
         var joints: Joints?
-        do {
-            try handler.perform([request])
-            if let obs = pickPitcher(request.results ?? []) {
-                joints = extractJoints(obs, imgW: imgW, imgH: imgH)
+        if distantPitcher && orientation == .up {
+            let top = (imgH * 0.12).rounded()
+            let width = (imgW * 0.268).rounded()
+            let height = (imgH * 0.43).rounded()
+            let source = CIImage(cvPixelBuffer: pixelBuffer)
+            for (index, column) in moundColumns.enumerated() {
+                let left = (imgW * column).rounded()
+                let bounds = CGRect(x: left, y: imgH - top - height, width: width, height: height)
+                let image = source.cropped(to: bounds)
+                    .transformed(by: CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY))
+                let focusedHandler = VNImageRequestHandler(ciImage: image, options: [:])
+                guard (try? focusedHandler.perform([request])) != nil,
+                      let observation = pickPitcher(request.results ?? [], distantPitcher: false) else { continue }
+                let candidate = extractJoints(observation, imgW: width, imgH: height,
+                                              origin: CGPoint(x: left, y: top))
+                if isDistantPitcher(candidate, imageHeight: imgH) {
+                    joints = candidate
+                    moundColumns.remove(at: index)
+                    moundColumns.insert(column, at: 0)
+                    break
+                }
             }
-        } catch {
-            joints = nil
         }
+        if joints == nil {
+            do {
+                try handler.perform([request])
+                if let observation = pickPitcher(request.results ?? [], distantPitcher: distantPitcher) {
+                    joints = extractJoints(observation, imgW: imgW, imgH: imgH)
+                }
+            } catch {
+                joints = nil
+            }
+        }
+        if distantPitcher && !isDistantPitcher(joints, imageHeight: imgH) { joints = nil }
         ingest(joints: joints, timestampMs: timestampMs)
     }
 
@@ -153,7 +258,13 @@ final class PitcherPoseGate {
 
     // MARK: - Internals
 
-    private func pickPitcher(_ observations: [VNHumanBodyPoseObservation]) -> VNHumanBodyPoseObservation? {
+    private func pickPitcher(_ observations: [VNHumanBodyPoseObservation], distantPitcher: Bool) -> VNHumanBodyPoseObservation? {
+        let foregroundHeight = distantPitcher ? observations.compactMap { observation -> CGFloat? in
+            guard let points = try? observation.recognizedPoints(.all) else { return nil }
+            let ys = points.values.filter { $0.confidence > 0.25 }.map { $0.location.y }
+            guard let top = ys.max(), let bottom = ys.min() else { return nil }
+            return top - bottom
+        }.max() ?? 0 : 0
         var best: VNHumanBodyPoseObservation?
         var bestScore: CGFloat = -1
         for obs in observations {
@@ -164,8 +275,10 @@ final class PitcherPoseGate {
             let ys = valid.map { $0.location.y }
             let bw = (xs.max() ?? 0) - (xs.min() ?? 0)
             let bh = (ys.max() ?? 0) - (ys.min() ?? 0)
-            guard bh >= 0.16 else { continue }
+            guard bh >= (distantPitcher ? 0.065 : 0.16) else { continue }
             let cx = ((xs.max() ?? 0) + (xs.min() ?? 0)) * 0.5
+            let cy = 1 - ((ys.max() ?? 0) + (ys.min() ?? 0)) * 0.5
+            if distantPitcher && (bh > foregroundHeight * 0.65 || cy > 0.67 || cx < 0.2 || cx > 0.8) { continue }
             let centerBias = max(0.2, 1.0 - abs(cx - 0.48) * 1.4)
             let score = bw * bh * centerBias
             if score > bestScore {
@@ -176,13 +289,23 @@ final class PitcherPoseGate {
         return best
     }
 
-    private func extractJoints(_ obs: VNHumanBodyPoseObservation, imgW: CGFloat, imgH: CGFloat) -> Joints {
+    private func isDistantPitcher(_ joints: Joints?, imageHeight: CGFloat) -> Bool {
+        guard let joints, let shoulder = joints.lShoulder ?? joints.rShoulder,
+              let hip = joints.lHip ?? joints.rHip else { return false }
+        let torso = hypot(shoulder.x - hip.x, shoulder.y - hip.y)
+        return torso >= imageHeight * 0.015 && torso <= imageHeight * 0.14
+    }
+
+    private func extractJoints(_ obs: VNHumanBodyPoseObservation, imgW: CGFloat, imgH: CGFloat, origin: CGPoint = .zero) -> Joints {
         // Vision 座標：正規化、左下為原點；轉成像素且 y 向下（與桌面版一致）
-        func p(_ name: VNHumanBodyPoseObservation.JointName) -> CGPoint? {
-            guard let pt = try? obs.recognizedPoint(name), pt.confidence > 0.25 else { return nil }
-            return CGPoint(x: pt.location.x * imgW, y: (1 - pt.location.y) * imgH)
+        func p(_ name: VNHumanBodyPoseObservation.JointName, confidence: Float = 0.25) -> CGPoint? {
+            guard let pt = try? obs.recognizedPoint(name), pt.confidence >= confidence else { return nil }
+            return CGPoint(x: origin.x + pt.location.x * imgW, y: origin.y + (1 - pt.location.y) * imgH)
         }
         return Joints(
+            nose: p(.nose),
+            rElbow: p(.rightElbow, confidence: 0.4), lElbow: p(.leftElbow, confidence: 0.4),
+            rReleaseWrist: p(.rightWrist, confidence: 0.4), lReleaseWrist: p(.leftWrist, confidence: 0.4),
             rWrist: p(.rightWrist), lWrist: p(.leftWrist),
             rShoulder: p(.rightShoulder), lShoulder: p(.leftShoulder),
             rHip: p(.rightHip), lHip: p(.leftHip),
@@ -199,7 +322,7 @@ final class PitcherPoseGate {
 
     private func ingest(joints: Joints?, timestampMs ts: Double) {
         guard let j = joints else {
-            samples.append(Sample(ts: ts, personSeen: false, rSpeed: 0, lSpeed: 0, rAbove: -1, lAbove: -1, kneeLift: 0))
+            samples.append(Sample(ts: ts, personSeen: false, rSpeed: 0, lSpeed: 0, rAbove: -1, lAbove: -1, kneeLift: 0, rightWrist: nil, leftWrist: nil))
             lastJoints = nil
             trimAndDetect()
             return
@@ -264,7 +387,7 @@ final class PitcherPoseGate {
                 ts: ts
             )
         }
-        samples.append(Sample(ts: ts, personSeen: true, rSpeed: rs, lSpeed: ls, rAbove: rAbove, lAbove: lAbove, kneeLift: knee))
+        samples.append(Sample(ts: ts, personSeen: true, rSpeed: rs, lSpeed: ls, rAbove: rAbove, lAbove: lAbove, kneeLift: knee, rightWrist: j.rWrist, leftWrist: j.lWrist))
         trimAndDetect()
     }
 
@@ -312,7 +435,8 @@ final class PitcherPoseGate {
         }
         guard windup >= Self.minWindupSamples else { return }
 
-        let ev = PoseReleaseEvent(releaseMs: peakTs, throwingHand: useR ? "R" : "L", score: sc)
+        let wrist = useR ? samples[c].rightWrist : samples[c].leftWrist
+        let ev = PoseReleaseEvent(wrist: wrist, releaseMs: peakTs, throwingHand: useR ? "R" : "L", score: sc)
         if let lastRel = releases.last, peakTs - lastRel.releaseMs < Self.minReleaseGapMs {
             // 若 1.5 秒內出現明顯更強的真正甩臂出手峰值，立即取代先前的拉臂小峰
             if sc > lastRel.score * 1.25 {

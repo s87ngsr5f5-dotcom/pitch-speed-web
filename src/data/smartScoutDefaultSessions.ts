@@ -28,7 +28,15 @@ export interface SmartScoutPitchRecord {
   plateYCm?: number;
   zoneId?: number;
   isStrike?: boolean;
-  measurement?: { flightTimeMs: number; detectionCount: number; automaticEndpoints?: boolean };
+  measurement?: {
+    flightTimeMs: number;
+    detectionCount: number;
+    automaticEndpoints?: boolean;
+    releaseTimestampMs?: number;
+    catchTimestampMs?: number;
+    flightStartMs?: number;
+    flightEndMs?: number;
+  };
   snapshotUrl?: string;      // 實測當下擷取之相機真實畫面
   videoUrl?: string;         // 使用者上傳之真實影片
   ribbonPath: {
@@ -145,22 +153,6 @@ export function buildTaperedRibbonPolygon(samples: RibbonSample[]): string {
 
 export const INITIAL_SMARTSCOUT_SESSIONS: SmartScoutSession[] = [];
 
-export function speakPitchResult(pitch: SmartScoutPitchRecord, enabled: boolean): void {
-  if (!enabled || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-  try {
-    window.speechSynthesis.cancel();
-    const text = pitch.isHitting
-      ? `擊球初速 ${Math.round(pitch.speedKmh)} 公里`
-      : `${pitch.pitchType}，預估球速 ${Math.round(pitch.speedKmh)} 公里每小時`;
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = 'zh-TW';
-    utter.rate = 1.08;
-    window.speechSynthesis.speak(utter);
-  } catch {
-    // ignore
-  }
-}
-
 export function classifyPitchTypeFromTrajectory(params: {
   speedKmh: number;
   horizontalBreakCm: number;
@@ -232,6 +224,7 @@ export function computeRealPitchFromDetections(params: {
   videoUrl?: string;
   videoClipId?: string;
   isFinalized?: boolean;
+  adjustForSparseDetections?: boolean;
 }): Omit<SmartScoutPitchRecord, 'id' | 'pitchNumber' | 'timestamp'> | null {
   if (params.discipline !== 'pitching') return null;
   const automaticEndpoints = !params.checkpoints;
@@ -240,6 +233,8 @@ export function computeRealPitchFromDetections(params: {
 
   const { videoWidth, videoHeight, cameraAngle, preferredPitchType, snapshotUrl, videoUrl } = params;
   const { track: rawTrack, speedKmh, flightTimeMs, detectionCount } = result;
+  const flightStartMs = result.flightStartMs ?? rawTrack[0].timestampMs;
+  const flightEndMs = result.flightEndMs ?? rawTrack[rawTrack.length - 1].timestampMs;
   const track = cleanAndSmoothTrajectory(rawTrack, videoWidth);
   const first = track[0];
   const last = track[track.length - 1];
@@ -247,6 +242,7 @@ export function computeRealPitchFromDetections(params: {
   const chordDx = last.x - first.x;
   const chordDy = last.y - first.y;
   const chordLen2 = chordDx * chordDx + chordDy * chordDy;
+  let midTimestampMs = track[Math.floor(track.length / 2)].timestampMs;
   let mid = {
     x: track[Math.floor(track.length / 2)].x,
     y: track[Math.floor(track.length / 2)].y,
@@ -262,6 +258,7 @@ export function computeRealPitchFromDetections(params: {
           x: track[i].x + (track[i + 1].x - track[i].x) * alpha,
           y: track[i].y + (track[i + 1].y - track[i].y) * alpha,
         };
+        midTimestampMs = track[i].timestampMs + (track[i + 1].timestampMs - track[i].timestampMs) * alpha;
         foundInterp = true;
         break;
       }
@@ -277,6 +274,7 @@ export function computeRealPitchFromDetections(params: {
         }
       }
       mid = { x: track[bestI].x, y: track[bestI].y };
+      midTimestampMs = track[bestI].timestampMs;
     }
   }
   const startX = first.x / videoWidth;
@@ -290,33 +288,39 @@ export function computeRealPitchFromDetections(params: {
   const pxToCm = 86 / Math.max(110, videoWidth * 0.2);
   const signX = behindPitcher ? -1 : 1;
   const rawHbCm = (mid.x - lineMidX) * pxToCm * signX * 1.8;
-  const flightSec = flightTimeMs / 1000;
+  const flightSec = (flightEndMs - flightStartMs) / 1000;
   // 精確重力拋物線弦高公式：(1/8)*g*t^2；平直快速球弧高小(IVB>0)，大曲球/指叉球彩虹弧高大(IVB<0)
   const gravitySagCm = 0.125 * 981 * flightSec * flightSec;
   const observedArcCm = (lineMidY - mid.y) * pxToCm * 1.6;
-  const rawVbCm = (gravitySagCm - observedArcCm) * 1.35 + 18;
+  const t = Math.max(0, Math.min(1, (midTimestampMs - flightStartMs) /
+    Math.max(1, flightEndMs - flightStartMs)));
+  const gravityAtMidpoint = gravitySagCm * 4 * t * (1 - t);
+  const rawVbCm = (gravityAtMidpoint - observedArcCm) * 1.35 + 18;
+  const isLob = speedKmh < 112 && flightSec >= 0.57 &&
+    observedArcCm >= Math.max(12, gravityAtMidpoint * 0.75);
 
   const horizontalBreakCm = Number(Math.max(-58, Math.min(58, rawHbCm)).toFixed(1));
   const verticalBreakCm = Number(Math.max(-58, Math.min(68, rawVbCm)).toFixed(1));
   const plateXCm = Number(Math.max(-42, Math.min(42, (endX - 0.48) * 140)).toFixed(1));
   const plateYCm = Number(Math.max(25, Math.min(130, 76 - (endY - 0.50) * 120)).toFixed(1));
 
+  const inferredPitchType = classifyPitchTypeFromTrajectory({ speedKmh, horizontalBreakCm, verticalBreakCm });
+  const metricPitchType: Record<string, string> = {
+    '四縫線快速球': 'four_seam', '伸卡球': 'sinker', '變速球': 'changeup',
+    '曲球': 'curveball', '滑球': 'slider', '卡特球': 'cutter', '指叉球': 'splitter',
+  };
   const metrics = buildSmartScoutMetrics({
     speedKmh,
+    pitchType: metricPitchType[inferredPitchType],
     horizontalBreakCm,
     verticalBreakCm,
     plateXCm,
     plateYCm,
   });
 
-  const pitchType =
-    preferredPitchType && preferredPitchType !== '未標記'
-      ? preferredPitchType
-      : classifyPitchTypeFromTrajectory({
-          speedKmh,
-          horizontalBreakCm,
-          verticalBreakCm,
-        });
+  const pitchType = preferredPitchType && preferredPitchType !== '未標記'
+    ? preferredPitchType
+    : isLob ? '高拋球' : inferredPitchType;
 
   const now = new Date();
   const recordedDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
@@ -344,17 +348,23 @@ export function computeRealPitchFromDetections(params: {
     plateSpeedKmh: metrics.plateSpeedKmh,
     verticalBreakCm: metrics.verticalBreakCm,
     horizontalBreakCm: metrics.horizontalBreakCm,
-    efficiencyPct: metrics.spinEfficiencyPct,
-    spinDirection: metrics.spinAxisClock,
-    spinAxisDeg: metrics.spinAxisDeg,
-    gyroDegree: Math.round(metrics.gyroAngleDeg),
-    activeSpinRpm: metrics.activeSpinRpm,
-    totalSpinRpm: metrics.spinRateRpm,
+    efficiencyPct: isLob ? undefined : metrics.spinEfficiencyPct,
+    spinDirection: isLob ? undefined : metrics.spinAxisClock,
+    spinAxisDeg: isLob ? undefined : metrics.spinAxisDeg,
+    gyroDegree: isLob ? undefined : Math.round(metrics.gyroAngleDeg),
+    activeSpinRpm: isLob ? undefined : metrics.activeSpinRpm,
+    totalSpinRpm: isLob ? undefined : metrics.spinRateRpm,
     plateXCm: metrics.plateXCm,
     plateYCm: metrics.plateYCm,
     zoneId: metrics.zoneId,
     isStrike: metrics.isStrike,
-    measurement: { flightTimeMs, detectionCount, automaticEndpoints },
+    measurement: {
+      flightTimeMs, detectionCount, automaticEndpoints,
+      releaseTimestampMs: rawTrack[0].timestampMs,
+      catchTimestampMs: rawTrack[rawTrack.length - 1].timestampMs,
+      flightStartMs,
+      flightEndMs,
+    },
     snapshotUrl,
     videoUrl,
     ribbonPath: {

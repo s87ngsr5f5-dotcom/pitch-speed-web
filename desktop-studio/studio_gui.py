@@ -11,6 +11,7 @@ SmartScout AI 棒球測速工作站 (Windows Desktop GUI)
 from __future__ import annotations
 
 import os
+import json
 import queue
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import threading
 import webbrowser
 from pathlib import Path
 import tkinter as tk
-from tkinter import filedialog, messagebox, scrolledtext, ttk
+from tkinter import filedialog, messagebox, scrolledtext, simpledialog, ttk
 
 STUDIO_DIR = Path(__file__).resolve().parent
 REPO_ROOT = STUDIO_DIR.parent
@@ -215,12 +216,12 @@ class SmartScoutStudioApp(tk.Tk):
         cfg_card = tk.Frame(self, bg=CARD_BG, highlightbackground=BORDER, highlightthickness=1)
         cfg_card.pack(fill="x", padx=16, pady=(0, 10))
 
-        cfg_inner = tk.Frame(cfg_card, bg=CARD_BG)
-        cfg_inner.pack(fill="x", padx=14, pady=10)
+        distance_row = tk.Frame(cfg_card, bg=CARD_BG)
+        distance_row.pack(fill="x", padx=14, pady=(10, 0))
 
-        tk.Label(cfg_inner, text="投捕距離 (m):", font=("Microsoft JhengHei UI", 9), fg=TEXT_MUTED, bg=CARD_BG).pack(side="left")
+        tk.Label(distance_row, text="投捕距離 (m):", font=("Microsoft JhengHei UI", 9), fg=TEXT_MUTED, bg=CARD_BG).pack(side="left")
         tk.Entry(
-            cfg_inner,
+            distance_row,
             textvariable=self.distance_var,
             width=7,
             bg="#0f172a",
@@ -229,6 +230,16 @@ class SmartScoutStudioApp(tk.Tk):
             relief="flat",
             font=("Consolas", 10),
         ).pack(side="left", padx=(6, 16))
+
+        for label, meters in (("少棒", "14.0"), ("青少棒", "16.5"), ("成棒", "18.44")):
+            tk.Radiobutton(
+                distance_row, text=f"{label} {meters}m", variable=self.distance_var, value=meters,
+                bg=CARD_BG, fg=TEXT_MAIN, selectcolor="#0f172a",
+                activebackground=CARD_BG, activeforeground=TEXT_MAIN,
+            ).pack(side="left", padx=(0, 4))
+
+        cfg_inner = tk.Frame(cfg_card, bg=CARD_BG)
+        cfg_inner.pack(fill="x", padx=14, pady=(4, 10))
 
         tk.Label(cfg_inner, text="拍攝視角:", font=("Microsoft JhengHei UI", 9), fg=TEXT_MUTED, bg=CARD_BG).pack(side="left")
         angle_cb = ttk.Combobox(
@@ -284,6 +295,25 @@ class SmartScoutStudioApp(tk.Tk):
         )
         self.run_btn.pack(side="left")
 
+        self.camera_btn = tk.Button(
+            act_bar,
+            text="開啟相機",
+            font=("Microsoft JhengHei UI", 10, "bold"),
+            bg=ACCENT_BLUE,
+            fg=BG_DARK,
+            relief="flat",
+            padx=12,
+            pady=8,
+            command=lambda: self._start_processing(camera=True),
+        )
+        self.camera_btn.pack(side="left", padx=(10, 0))
+        self.calibration_btn = tk.Button(
+            act_bar, text="校準測速", command=self._start_calibrated_camera,
+            font=("Microsoft JhengHei UI", 10, "bold"), bg=ACCENT_BLUE, fg=BG_DARK,
+            relief="flat", padx=12, pady=8,
+        )
+        self.calibration_btn.pack(side="left", padx=(10, 0))
+
         self.stop_btn = tk.Button(
             act_bar,
             text="⏹ 停止",
@@ -336,6 +366,11 @@ class SmartScoutStudioApp(tk.Tk):
         )
         self.log_text.pack(fill="both", expand=True, padx=14, pady=(0, 12))
         self._append_log("歡迎使用 SmartScout AI 棒球測速工作站！\n")
+        tk.Button(
+            self, text="投球清單", command=self._show_pitch_list,
+            bg=CARD_BG, fg=TEXT_MAIN, relief="flat",
+        ).pack(anchor="e", padx=14, pady=(0, 4))
+
         self._append_log("提示：點上方「選取影片檔」或「選取整個資料夾」，再按紅色「開始高精度批次測速與產片」。\n")
         self._append_log("以後若有新模型或新功能，直接點右上角「🔄 檢查並更新」即可一鍵同步最新程式！\n")
 
@@ -370,14 +405,62 @@ class SmartScoutStudioApp(tk.Tk):
         self.selected_paths.clear()
         self.file_listbox.delete(0, "end")
 
+    def _show_pitch_list(self) -> None:
+        try:
+            entries = json.loads((OUTPUT_DIR / "session_report.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            messagebox.showinfo("投球清單", "目前沒有可播放的測速報表。")
+            return
+        if not isinstance(entries, list) or not entries:
+            messagebox.showinfo("投球清單", "目前沒有可播放的測速結果。")
+            return
+
+        dialog = tk.Toplevel(self)
+        dialog.title("投球清單")
+        dialog.geometry("640x380")
+        clips = tk.Listbox(dialog, exportselection=False)
+        clips.pack(fill="both", expand=True, padx=12, pady=10)
+        paths = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            name = entry.get("output_video")
+            if not isinstance(name, str) or Path(name).name != name or Path(name).suffix.lower() != ".mp4":
+                continue
+            path = OUTPUT_DIR / name
+            if not path.is_file():
+                continue
+            paths.append(path)
+            clips.insert("end", f"{entry.get('pitch_index', '—')} · {entry.get('speed_kmh', '—')} km/h · {entry.get('source_video', '')}")
+
+        def play(_event=None):
+            choice = clips.curselection()
+            if choice:
+                try:
+                    os.startfile(paths[choice[0]])
+                except OSError as error:
+                    messagebox.showwarning("無法播放", str(error), parent=dialog)
+
+        if paths:
+            clips.selection_set(0)
+        clips.bind("<Double-Button-1>", play)
+        clips.bind("<Return>", play)
+        tk.Button(dialog, text="播放所選投球", command=play).pack(pady=(0, 10))
+
     def _open_output_dir(self) -> None:
         OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         os.startfile(str(OUTPUT_DIR))
 
-    def _start_processing(self) -> None:
+    def _start_calibrated_camera(self) -> None:
+        distance = simpledialog.askfloat("校準測速", "輸入出手點到本壘或球網的實測距離（公尺）",
+                                         parent=self, minvalue=0.01)
+        if distance is not None:
+            self._start_processing(camera=True, flight_distance=distance)
+
+    def _start_processing(self, *, camera: bool = False, flight_distance: float | None = None) -> None:
         if self.is_running:
             return
-        if not self.selected_paths:
+        if not camera and not self.selected_paths:
             messagebox.showwarning("尚未選擇影片", "請先點選「選取影片檔」或「選取整個資料夾」。")
             return
         try:
@@ -391,20 +474,25 @@ class SmartScoutStudioApp(tk.Tk):
         cmd = [
             get_python_exe(),
             str(ENGINE_SCRIPT),
-            *self.selected_paths,
-            "-o", str(OUTPUT_DIR),
             "--distance", str(dist),
             "--angle", self.angle_var.get(),
-            "--slowmo", self.slowmo_var.get(),
         ]
-        if self.prefer640_var.get():
-            cmd.append("--prefer-640")
+        if camera:
+            cmd.extend(["--camera", "0"])
+            if flight_distance is not None:
+                cmd.extend(["--flight-distance", str(flight_distance)])
+        else:
+            cmd.extend([*self.selected_paths, "-o", str(OUTPUT_DIR), "--slowmo", self.slowmo_var.get()])
+            if self.prefer640_var.get():
+                cmd.append("--prefer-640")
 
         self.is_running = True
         self.run_btn.configure(state="disabled")
+        self.camera_btn.configure(state="disabled")
+        self.calibration_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self._append_log("\n" + "=" * 60 + "\n")
-        self._append_log(f"啟動批次測速引擎...\n")
+        self._append_log("啟動相機測速引擎...\n" if camera else "啟動批次測速引擎...\n")
 
         def run_thread() -> None:
             try:
@@ -432,6 +520,8 @@ class SmartScoutStudioApp(tk.Tk):
                 self.worker_proc = None
                 self.is_running = False
                 self.after(0, lambda: self.run_btn.configure(state="normal"))
+                self.after(0, lambda: self.camera_btn.configure(state="normal"))
+                self.after(0, lambda: self.calibration_btn.configure(state="normal"))
                 self.after(0, lambda: self.stop_btn.configure(state="disabled"))
 
         threading.Thread(target=run_thread, daemon=True).start()

@@ -1,10 +1,11 @@
+import { isDistantPitcherPose, isForegroundPitcherEndpoint, isNearCatcherGlove, isNearPitcherRelease, isOutsideForegroundPlayer, matchesDistantPitcherRelease } from './pitcherPoseGate';
 import {
   SmartScoutPitchRecord,
   computeRealPitchFromDetections,
 } from '../data/smartScoutDefaultSessions';
 import { MAX_PITCH_SAMPLE_GAP_MS } from './smartScoutEngine';
 import { extractFlyingBallTrackFromFrames, MotionFrame } from './motionBallTracker';
-import { PitcherPoseGate, PoseReleaseEvent } from './pitcherPoseGate';
+import { PitcherPoseGate, PoseKeypoints, PoseReleaseEvent } from './pitcherPoseGate';
 import { BallDetection, TunnelBoxConfig } from '../types';
 
 export interface ActivitySample {
@@ -181,6 +182,44 @@ export function pickPitchScanWindows(
     .sort((a, b) => (a.preferYolo === b.preferYolo ? a.startSec - b.startSec : a.preferYolo ? -1 : 1));
 }
 
+function spatialBin(det: BallDetection): number {
+  return (Math.floor(det.x / 14) << 16) | (Math.floor(det.y / 14) & 0xffff);
+}
+
+function hasStableAppearance(samples: BallDetection[]): boolean {
+  const robustRange = (values: number[]) => {
+    values.sort((a, b) => a - b);
+    const trim = Math.floor(values.length / 10);
+    return values[values.length - 1 - trim] - values[trim];
+  };
+  const sizes = samples.map((sample) => Math.max(sample.width, sample.height));
+  const sizeSpread = robustRange(sizes);
+  return sizeSpread <= Math.max(2, sizes[Math.floor(sizes.length / 2)] * 0.24) &&
+    Math.hypot(robustRange(samples.map((sample) => sample.x)), robustRange(samples.map((sample) => sample.y))) <= 4;
+}
+
+/** A 14px cell can hold a real shrinking ball for many consecutive frames. */
+export function persistentBackgroundBins(frames: readonly BallDetection[][]): Set<number> {
+  const samplesByBin = new Map<number, BallDetection[]>();
+  for (const detections of frames) {
+    const binsThisFrame = new Set<number>();
+    for (const detection of detections) {
+      const bin = spatialBin(detection);
+      if (binsThisFrame.has(bin)) continue;
+      binsThisFrame.add(bin);
+      const samples = samplesByBin.get(bin);
+      if (samples) samples.push(detection);
+      else samplesByBin.set(bin, [detection]);
+    }
+  }
+  const result = new Set<number>();
+  for (const [bin, samples] of samplesByBin) {
+    if (samples.length < 6 || samples.at(-1)!.timestampMs - samples[0].timestampMs < 450) continue;
+    if (hasStableAppearance(samples)) result.add(bin);
+  }
+  return result;
+}
+
 function isCorridorBall(det: BallDetection, vw: number, vh: number, hasRegion: boolean): boolean {
   if (vw <= 0 || vh <= 0) return false;
   const bw = Math.max(1, det.width);
@@ -192,25 +231,44 @@ function isCorridorBall(det: BallDetection, vw: number, vh: number, hasRegion: b
   return ny >= 0.08 && ny <= 0.78;
 }
 
-function seekVideoTo(video: HTMLVideoElement, timeSec: number): Promise<void> {
+function seekVideoTo(video: HTMLVideoElement, timeSec: number): Promise<boolean> {
+  const target = Math.max(0, Math.min(video.duration || timeSec, timeSec));
+  const ready = () => !video.seeking && video.readyState >= 2 && Math.abs(video.currentTime - target) < 0.003;
+  if (ready()) return Promise.resolve(true);
   return new Promise((resolve) => {
-    const target = Math.max(0, Math.min(video.duration || timeSec, timeSec));
-    if (Math.abs(video.currentTime - target) < 0.003) {
-      resolve();
-      return;
-    }
-    let done = false;
     const finish = () => {
-      if (done) return;
-      done = true;
-      window.clearTimeout(timer);
+      window.clearTimeout(timeout);
       video.removeEventListener('seeked', finish);
-      resolve();
+      video.removeEventListener('error', finish);
+      resolve(ready());
     };
-    const timer = window.setTimeout(finish, 400);
+    const timeout = window.setTimeout(finish, 1500);
     video.addEventListener('seeked', finish, { once: true });
-    video.currentTime = target;
+    video.addEventListener('error', finish, { once: true });
+    if (Math.abs(video.currentTime - target) >= 0.003) video.currentTime = target;
   });
+}
+
+async function seekPresentationFrame(video: HTMLVideoElement, seconds: number) {
+  if (typeof video.requestVideoFrameCallback !== 'function') {
+    return { ready: await seekVideoTo(video, seconds), mediaTime: null };
+  }
+  let frameId = 0;
+  let expire: number | undefined;
+  const presented = new Promise<number | null>((resolve) => {
+    frameId = video.requestVideoFrameCallback((_, metadata) => {
+      window.clearTimeout(expire);
+      const time = metadata.mediaTime;
+      resolve(time <= seconds + 0.005 && time >= seconds - 0.075 ? time : null);
+    });
+    expire = window.setTimeout(() => {
+      video.cancelVideoFrameCallback(frameId);
+      resolve(null);
+    }, 55);
+  });
+  const ready = await seekVideoTo(video, seconds);
+  const mediaTime = await presented;
+  return { ready, mediaTime };
 }
 
 function waitVideoReady(video: HTMLVideoElement): Promise<boolean> {
@@ -239,6 +297,8 @@ function waitVideoReady(video: HTMLVideoElement): Promise<boolean> {
 export interface SmartAnalyzeParams {
   videoUrl: string;
   durationSec: number;
+  collectAll?: boolean;
+  searchEntireClip?: boolean;
   windows: ScanWindow[];
   yoloSeedTimesSec?: number[];
   cameraAngle: 'behind_pitcher' | 'behind_catcher';
@@ -248,12 +308,13 @@ export interface SmartAnalyzeParams {
   preferredPitchType: string;
   region?: { x: number; y: number; width: number; height: number } | null;
   releaseEvents?: PoseReleaseEvent[] | null;
-  onScanFrame: (bitmap: ImageBitmap, timestampMs: number, width: number, height: number) => Promise<BallDetection | null>;
+  onScanFrame: (bitmap: ImageBitmap, timestampMs: number, width: number, height: number) => Promise<BallDetection[]>;
   onScanPoseFrame?: (
     bitmap: ImageBitmap,
     timestampMs: number,
     width: number,
     height: number,
+    distantPitcher?: boolean,
   ) => Promise<Array<[number, number, number]> | null>;
   isCancelled: () => boolean;
   onProgress?: (msg: string) => void;
@@ -272,10 +333,13 @@ export interface SmartAnalyzeResult {
  */
 export async function analyzeUploadedPitchWindows(
   params: SmartAnalyzeParams,
-): Promise<SmartAnalyzeResult | null> {
+  ballObservations = new Map<number, BallDetection[]>(),
+): Promise<SmartAnalyzeResult[]> {
   const {
     videoUrl,
     durationSec,
+    collectAll = false,
+    searchEntireClip = false,
     windows: initialWindows,
     yoloSeedTimesSec = [],
     cameraAngle,
@@ -291,7 +355,7 @@ export async function analyzeUploadedPitchWindows(
     onProgress,
   } = params;
 
-  if (initialWindows.length === 0 && !(durationSec > 0.4)) return null;
+  if (initialWindows.length === 0 && !(durationSec > 0.4)) return [];
 
   const hidden = document.createElement('video');
   hidden.muted = true;
@@ -301,7 +365,7 @@ export async function analyzeUploadedPitchWindows(
 
   try {
     const ready = await waitVideoReady(hidden);
-    if (!ready || isCancelled()) return null;
+    if (!ready || isCancelled()) return [];
 
     const origW = hidden.videoWidth;
     const origH = hidden.videoHeight;
@@ -312,7 +376,7 @@ export async function analyzeUploadedPitchWindows(
     // - Short clips (<= 4.5s): always scan the exact fixed full clip [0, dur - 0.04].
     // - Long clips (> 4.5s): deterministic 0.5s coarse steady-activity probe with 0.1s-quantized window bounds.
     const quantizeWin = (w: ScanWindow): ScanWindow => {
-      const s = Math.max(0, Math.floor(w.startSec * 10) / 10);
+      const s = Math.max(0, Math.floor(w.startSec * 10) / 10 - 0.3);
       const e = Math.min(Math.max(s + 0.4, durationSec - 0.04), Math.ceil(w.endSec * 10) / 10);
       return { startSec: s, endSec: e, preferYolo: w.preferYolo };
     };
@@ -342,11 +406,11 @@ export async function analyzeUploadedPitchWindows(
         const yMin = Math.floor(cph * 0.14);
         const yMax = Math.ceil(cph * 0.78);
         for (let t = 0.4; t <= durCap - 0.35; t += 0.5) {
-          if (isCancelled()) return null;
+          if (isCancelled()) return [];
           try {
-            await seekVideoTo(hidden, t);
+            if (!(await seekVideoTo(hidden, t))) continue;
             const g1 = readSmallGray();
-            await seekVideoTo(hidden, Math.min(durCap - 0.05, t + 0.036));
+            if (!(await seekVideoTo(hidden, Math.min(durCap - 0.05, t + 0.036)))) continue;
             const g2 = readSmallGray();
             let total = 0, highDiff = 0, changed = 0, active = 0;
             for (let y = 0; y < cph; y += 2) {
@@ -368,95 +432,148 @@ export async function analyzeUploadedPitchWindows(
           }
         }
         // Pass [] (not jittery 1.0x yoloSeedTimesSec) so long-clip windows are 100% deterministic across runs
-        const detWins = pickPitchScanWindows(durationSec, probed, []).map((w) => ({
-          ...quantizeWin(w),
-          preferYolo: w.preferYolo || yoloSeedTimesSec.some((s) => s >= w.startSec - 0.3 && s <= w.endSec + 0.3),
+        const detWins = pickPitchScanWindows(durationSec, probed, []).map((win) => ({
+          ...quantizeWin(win), preferYolo: true,
         }));
         if (detWins.length > 0) windows = detWins;
       }
     }
 
-    // Pass 1: Zero-drop YOLO window scan (fast & radar-accurate on known/seed windows)
-    for (const win of windows) {
-      if (!win.preferYolo) continue;
-      if (isCancelled()) return null;
-      onProgress?.('AI 精準鎖定球路中…');
+    const catcherTemporalFirst = cameraAngle === 'behind_catcher' && !checkpoints;
+    if (collectAll || searchEntireClip) {
+      windows = [];
+      // Consecutive windows overlap by more than the maximum accepted flight time.
+      for (let startSec = 0; startSec < durationSec - 0.32; startSec += 1.8) {
+        windows.push({ startSec, endSec: Math.min(durationSec - 0.04, startSec + 3.2), preferYolo: !catcherTemporalFirst });
+      }
+    }
+    const results: SmartAnalyzeResult[] = [];
+    const remember = (candidate: SmartAnalyzeResult) => {
+      const releaseTime = (result: SmartAnalyzeResult) => result.record.measurement?.releaseTimestampMs ??
+        result.catchSec * 1000 - (result.record.measurement?.flightTimeMs ?? 0);
+      const index = results.findIndex((existing) =>
+        Math.abs(existing.catchSec - candidate.catchSec) < 1.05 ||
+        Math.abs(releaseTime(existing) - releaseTime(candidate)) < 1050,
+      );
+      if (index < 0) {
+        results.push(candidate);
+        return;
+      }
+      const existing = results[index];
+      const candidateCount = candidate.record.measurement?.detectionCount ?? 0;
+      const existingCount = existing.record.measurement?.detectionCount ?? 0;
+      if ((candidate.source === 'yolo' && existing.source !== 'yolo') ||
+          (candidate.source === existing.source && candidateCount > existingCount)) results[index] = candidate;
+    };
+    const yoloWindows = new Set<ScanWindow>();
 
-      const nSteps = Math.max(1, Math.floor((win.endSec - win.startSec) / stepSec));
-      const rawDets: BallDetection[] = [];
-      const binCounts = new Map<number, number>();
-
-      for (let i = 0; i <= nSteps; i++) {
-        if (isCancelled()) return null;
-        const tSec = Math.min(win.endSec, win.startSec + i * stepSec);
-        await seekVideoTo(hidden, tSec);
-        if (isCancelled()) return null;
-
-        let bmp: ImageBitmap;
+    const hasPlausibleCatch = async (record: SmartAnalyzeResult['record'], catchSec: number, verifyGlove = false) => {
+      if (checkpoints) return true;
+      if (!onScanPoseFrame) return !verifyGlove;
+      const x = record.ribbonPath.endX * origW;
+      const y = record.ribbonPath.endY * origH;
+      const catchOffsets = cameraAngle === 'behind_catcher' || verifyGlove
+        ? [0, -stepSec, -2 * stepSec, -3 * stepSec, stepSec] : [0];
+      for (const delta of catchOffsets) {
+        const time = Math.max(0, Math.min(durationSec - 0.04, catchSec + delta));
+        if (!(await seekVideoTo(hidden, time))) continue;
+        if (isCancelled()) return false;
         try {
-          if (region) {
-            const cw = Math.max(1, Math.round(region.width * origW));
-            const ch = Math.max(1, Math.round(region.height * origH));
-            if (workCanvas.width !== cw) workCanvas.width = cw;
-            if (workCanvas.height !== ch) workCanvas.height = ch;
-            const c2 = workCanvas.getContext('2d');
-            if (!c2) continue;
-            c2.drawImage(hidden, region.x * origW, region.y * origH, region.width * origW, region.height * origH, 0, 0, cw, ch);
-            bmp = await createImageBitmap(workCanvas);
+          const bitmap = await createImageBitmap(hidden);
+          const pose = await onScanPoseFrame(bitmap, Math.round(time * 1000), origW, origH);
+          if (cameraAngle === 'behind_catcher') {
+            if (isNearCatcherGlove(pose, x, y, origH)) return true;
           } else {
-            bmp = await createImageBitmap(hidden);
+            if (!verifyGlove) return !isForegroundPitcherEndpoint(pose, x, y, origH);
+            if (!isOutsideForegroundPlayer(pose, x, y)) continue;
+            const side = Math.max(1, Math.round(Math.min(origW, origH) * 0.24));
+            const left = Math.max(0, Math.min(origW - side, Math.round(x - side / 2)));
+            const top = Math.max(0, Math.min(origH - side, Math.round(y - side / 2)));
+            const crop = await createImageBitmap(hidden, left, top, side, side);
+            const catcher = await onScanPoseFrame(crop, Math.round(time * 1000), side, side);
+            if (isNearCatcherGlove(catcher, x - left, y - top, side)) return true;
           }
         } catch {
-          workCanvas.width = origW;
-          workCanvas.height = origH;
-          const c2 = workCanvas.getContext('2d');
-          if (!c2) continue;
-          c2.drawImage(hidden, 0, 0, origW, origH);
-          bmp = await createImageBitmap(workCanvas);
+          // The other reception frames can still show the glove.
         }
+      }
+      return cameraAngle === 'behind_pitcher' && !verifyGlove;
+    };
 
-        const tsMs = Math.round(tSec * 1000);
-        const det = await onScanFrame(bmp, tsMs, region ? bmp.width : origW, region ? bmp.height : origH);
-        if (isCancelled()) return null;
-        if (!det) continue;
+    const scanBallFrame = async (tSec: number): Promise<BallDetection[]> => {
+      const tsMs = Math.round(tSec * 1000);
+      const cached = ballObservations.get(tsMs);
+      if (cached) return cached;
+      if (isCancelled() || !(await seekVideoTo(hidden, tSec)) || isCancelled()) return [];
 
-        const mapped: BallDetection = region
-          ? {
-              ...det,
-              x: region.x * origW + det.x,
-              y: region.y * origH + det.y,
-            }
-          : det;
-
-        if (!isCorridorBall(mapped, origW, origH, Boolean(region))) continue;
-        const binKey = (Math.floor(mapped.x / 14) << 16) | (Math.floor(mapped.y / 14) & 0xffff);
-        const bc = (binCounts.get(binKey) ?? 0) + 1;
-        binCounts.set(binKey, bc);
-        if (bc >= 6) continue;
-
-        rawDets.push(mapped);
+      let bmp: ImageBitmap;
+      try {
+        if (region) {
+          const cw = Math.max(1, Math.round(region.width * origW));
+          const ch = Math.max(1, Math.round(region.height * origH));
+          if (workCanvas.width !== cw) workCanvas.width = cw;
+          if (workCanvas.height !== ch) workCanvas.height = ch;
+          const c2 = workCanvas.getContext('2d');
+          if (!c2) return [];
+          c2.drawImage(hidden, region.x * origW, region.y * origH, region.width * origW, region.height * origH, 0, 0, cw, ch);
+          bmp = await createImageBitmap(workCanvas);
+        } else {
+          bmp = await createImageBitmap(hidden);
+        }
+      } catch {
+        workCanvas.width = origW;
+        workCanvas.height = origH;
+        const c2 = workCanvas.getContext('2d');
+        if (!c2) return [];
+        c2.drawImage(hidden, 0, 0, origW, origH);
+        bmp = await createImageBitmap(workCanvas);
       }
 
-      // Link longest continuous flight segment from rawDets
+      const detections = await onScanFrame(bmp, tsMs, region ? bmp.width : origW, region ? bmp.height : origH);
+      if (isCancelled()) return [];
+      const mapped = detections.map((det) => region
+        ? { ...det, x: region.x * origW + det.x, y: region.y * origH + det.y } : det
+      ).filter((det) => isCorridorBall(det, origW, origH, Boolean(region)));
+      ballObservations.set(tsMs, mapped);
+      if (ballObservations.size > 900) {
+        const oldest = ballObservations.keys().next().value;
+        if (oldest !== undefined) ballObservations.delete(oldest);
+      }
+      return mapped;
+    };
+
+    const linkCandidates = (candidatesByFrame: BallDetection[][], staticBins: Set<number>) => {
+      // Follow the closest predicted candidate, while removing repeated fixed lights from all frames.
+      // Keep separated bursts so a false first burst cannot lock out the actual pitch later in a window.
       const track: BallDetection[] = [];
-      for (const d of rawDets) {
-        if (track.length === 0) {
-          track.push(d);
+      for (const frame of candidatesByFrame) {
+        const candidates = frame.filter((det) => !staticBins.has(spatialBin(det)));
+        const [best] = candidates;
+        if (!best) continue;
+        const prev = track[track.length - 1];
+        const before = track[track.length - 2];
+        const gap = best.timestampMs - (prev?.timestampMs ?? -Infinity);
+        if (!prev || gap > MAX_PITCH_SAMPLE_GAP_MS) {
+          if (best.confidence >= 0.22) track.push(best);
           continue;
         }
-        const prev = track[track.length - 1];
-        const dt = d.timestampMs - prev.timestampMs;
-        const step = Math.hypot(d.x - prev.x, d.y - prev.y);
-        if (dt > 0 && dt <= Math.max(MAX_PITCH_SAMPLE_GAP_MS, 200) && step <= origW * 0.22) {
-          track.push(d);
-        } else if (track.length < 5) {
-          track.length = 0;
-          track.push(d);
-        }
-      }
 
-      if (track.length >= 5) {
-        const record = computeRealPitchFromDetections({
+        const dt = before ? prev.timestampMs - before.timestampMs : 0;
+        const factor = before && dt > 0 && dt <= MAX_PITCH_SAMPLE_GAP_MS ? gap / dt : 0;
+        const x = prev.x + (prev.x - (before?.x ?? prev.x)) * factor;
+        const y = prev.y + (prev.y - (before?.y ?? prev.y)) * factor;
+        const closest = candidates.map((det) => ({ det, error: Math.hypot(det.x - x, det.y - y) }))
+          .filter(({ det, error }) => error <= Math.max(46, origW * 0.14) &&
+            Math.hypot(det.x - prev.x, det.y - prev.y) <= origW * 0.22)
+          .sort((lhs, rhs) => lhs.error - rhs.error)[0];
+        if (closest) track.push(closest.det);
+      }
+      return track;
+    };
+
+    const buildYoloPitch = (track: BallDetection[]) => track.length < 5
+      ? null
+      : computeRealPitchFromDetections({
           detections: track,
           videoWidth: origW,
           videoHeight: origH,
@@ -468,10 +585,62 @@ export async function analyzeUploadedPitchWindows(
           videoUrl,
           isFinalized: true,
         });
-        if (record) {
-          const catchSec = track[track.length - 1].timestampMs / 1000;
-          return { record, catchSec, source: 'yolo' };
+
+    // Pass 1: scan the candidate windows at 30 Hz.
+    for (const win of windows) {
+      if (!win.preferYolo || catcherTemporalFirst) continue;
+      if (isCancelled()) return [];
+      onProgress?.('AI 精準鎖定球路中…');
+      const nSteps = Math.max(1, Math.floor((win.endSec - win.startSec) / stepSec));
+      const candidatesByFrame: BallDetection[][] = [];
+      for (let i = 0; i <= nSteps; i++) {
+        if (isCancelled()) return [];
+        candidatesByFrame.push(await scanBallFrame(Math.min(win.endSec, win.startSec + i * stepSec)));
+      }
+
+      const staticBins = persistentBackgroundBins(candidatesByFrame);
+      let track = linkCandidates(candidatesByFrame, staticBins);
+      let record = buildYoloPitch(track);
+      const catchMs = record?.measurement?.catchTimestampMs;
+      const endpoint = track.find((sample) => sample.timestampMs === catchMs);
+      if (endpoint && !checkpoints && durationSec <= 12 && win.startSec >= 0.45) {
+        const bin = spatialBin(endpoint);
+        const terminal = candidatesByFrame.flatMap((frame) => {
+          const match = frame.find((candidate) => spatialBin(candidate) === bin);
+          return match && match.timestampMs >= endpoint.timestampMs ? [[match]] : [];
+        });
+        // A stationary feature can disappear during the delivery. When a candidate
+        // stops at a stable location, audit the portion omitted by the activity scan.
+        if (terminal.length >= 3 && hasStableAppearance(terminal.map(([point]) => point))) {
+          const observations = new Map(terminal.map((frame) => [frame[0].timestampMs, frame]));
+          for (let time = 0; time < win.startSec; time += 2 * stepSec) {
+            if (isCancelled()) return [];
+            const match = (await scanBallFrame(time)).find((point) => spatialBin(point) === bin);
+            if (!match) continue;
+            observations.set(match.timestampMs, [match]);
+            for (const delta of [-stepSec, stepSec]) {
+              const neighbor = time + delta;
+              if (neighbor < 0 || neighbor >= win.startSec) continue;
+              const other = (await scanBallFrame(neighbor)).find((point) => spatialBin(point) === bin);
+              if (other) observations.set(other.timestampMs, [other]);
+            }
+            const ordered = [...observations.values()].sort((a, b) => a[0].timestampMs - b[0].timestampMs);
+            if (persistentBackgroundBins(ordered).has(bin)) {
+              staticBins.add(bin);
+              track = linkCandidates(candidatesByFrame, staticBins);
+              record = buildYoloPitch(track);
+              break;
+            }
+          }
         }
+      }
+      if (record) {
+        const catchSec = (record.measurement?.catchTimestampMs ?? track[track.length - 1].timestampMs) / 1000;
+        if (!(await hasPlausibleCatch(record, catchSec)) || isCancelled()) continue;
+        const candidate = { record, catchSec, source: 'yolo' as const };
+        if (!collectAll) return [candidate];
+        remember(candidate);
+        yoloWindows.add(win);
       }
     }
 
@@ -482,7 +651,7 @@ export async function analyzeUploadedPitchWindows(
     workCanvas.width = pw;
     workCanvas.height = ph;
     const tCtx = workCanvas.getContext('2d', { willReadFrequently: true });
-    if (!tCtx) return null;
+    if (!tCtx) return [];
 
     // Fast duplicate-frame check (prevents VFR/fractional-fps seek duplicates from zeroing 3-frame temporal diffs!)
     const isDuplicateGray = (a: Uint8Array, b: Uint8Array): boolean => {
@@ -502,18 +671,26 @@ export async function analyzeUploadedPitchWindows(
     const temporalStepSec = 1 / 36;
 
     for (const win of windows) {
-      if (isCancelled()) return null;
+      if (isCancelled()) return [];
+      if (yoloWindows.has(win)) continue;
       onProgress?.('AI 軌跡彈道追蹤中…');
 
       const nSteps = Math.max(1, Math.floor((win.endSec - win.startSec) / temporalStepSec));
       const motionFrames: MotionFrame[] = [];
+      const presentationTimes: Array<number | null> = [];
+      const pitcherPoses: { frameIndex: number; pose: PoseKeypoints | null }[] = [];
       const localPoseGate = new PitcherPoseGate();
+      let catcherPose: PoseKeypoints | null = null;
+      const moundColumns = [0.37, 0.57, 0.17];
+      let moundLeft = moundColumns[0];
+      let previousMediaTime = -Infinity;
 
       for (let i = 0; i <= nSteps; i++) {
-        if (isCancelled()) return null;
+        if (isCancelled()) return [];
         const tSec = Math.min(win.endSec, win.startSec + i * temporalStepSec);
-        await seekVideoTo(hidden, tSec);
-        if (isCancelled()) return null;
+        const frame = await seekPresentationFrame(hidden, tSec);
+        if (!frame.ready) continue;
+        if (isCancelled()) return [];
         const tsMs = Math.round(tSec * 1000);
         try {
           tCtx.drawImage(hidden, 0, 0, pw, ph);
@@ -526,26 +703,86 @@ export async function analyzeUploadedPitchWindows(
           if (motionFrames.length > 0 && isDuplicateGray(gray, motionFrames[motionFrames.length - 1].gray)) {
             continue;
           }
-          // Run zero-drop pose on every unique frame for behind_pitcher view (behind_catcher foreground is catcher/umpire!)
-          if (onScanPoseFrame && !region && cameraAngle === 'behind_pitcher') {
+          const sampleCatcher = catcherTemporalFirst && motionFrames.length % 2 === 0;
+          const sampleDistantPitcher = catcherTemporalFirst && !sampleCatcher;
+          const samplePitcher = (!region && cameraAngle === 'behind_pitcher') || sampleDistantPitcher;
+          if (onScanPoseFrame && (samplePitcher || sampleCatcher)) {
             try {
-              const pBmp = await createImageBitmap(workCanvas);
-              const kp = await onScanPoseFrame(pBmp, tsMs, origW, origH);
-              if (isCancelled()) return null;
-              localPoseGate.ingest(kp, tsMs);
+              let kp: PoseKeypoints | null;
+              if (sampleDistantPitcher) {
+                const y = Math.round(ph * 0.12);
+                const width = Math.max(1, Math.round(pw * 0.268));
+                const height = Math.max(1, Math.round(ph * 0.43));
+                kp = null;
+                // Reuse the last tile with a distant pitcher. Off-center cameras
+                // can put the mound outside the central crop.
+                for (const left of [moundLeft, ...moundColumns.filter((column) => column !== moundLeft)]) {
+                  if (isCancelled()) return [];
+                  const x = Math.round(pw * left);
+                  const bitmap = await createImageBitmap(workCanvas, x, y, width, height);
+                  const cropped = await onScanPoseFrame(bitmap, tsMs, width, height);
+                  const mapped = cropped?.map(([px, py, confidence]) =>
+                    [(px + x) * origW / pw, (py + y) * origH / ph, confidence] as const,
+                  ) ?? null;
+                  if (isDistantPitcherPose(mapped, catcherPose, origH)) {
+                    kp = mapped;
+                    moundLeft = left;
+                    break;
+                  }
+                }
+                if (!isDistantPitcherPose(kp, catcherPose, origH) && !isCancelled()) {
+                  const fullFrame = await createImageBitmap(workCanvas);
+                  kp = await onScanPoseFrame(fullFrame, tsMs, origW, origH, true);
+                }
+                if (!isDistantPitcherPose(kp, catcherPose, origH)) kp = null;
+              } else {
+                const bitmap = await createImageBitmap(workCanvas);
+                kp = await onScanPoseFrame(bitmap, tsMs, origW, origH);
+              }
+              if (isCancelled()) return [];
+              if (samplePitcher) {
+                localPoseGate.ingest(kp, tsMs);
+                pitcherPoses.push({ frameIndex: motionFrames.length, pose: kp });
+              }
+              if (sampleCatcher) catcherPose = kp;
             } catch {
-              // ignore pose frame error
+              if (sampleCatcher) catcherPose = null;
+              if (samplePitcher) pitcherPoses.push({ frameIndex: motionFrames.length, pose: null });
             }
           }
           const excl = !region ? localPoseGate.getLatestExclusion(tsMs) : null;
-          motionFrames.push({ timestampMs: tsMs, gray, exclusion: excl });
+          motionFrames.push({ timestampMs: tsMs, gray, exclusion: excl, catcherPose });
+          const mediaTime = frame.mediaTime !== null && frame.mediaTime > previousMediaTime ? frame.mediaTime : null;
+          presentationTimes.push(mediaTime);
+          if (mediaTime !== null) previousMediaTime = mediaTime;
         } catch {
           // ignore frame
         }
       }
 
-      // Normalize deduplicated frame timestamps to uniform true video cadence (eliminates 1/36s seek-phase jitter!)
-      if (motionFrames.length >= 6) {
+      // Keep presentation timestamps when the browser exposes most decoded frame times.
+      // Interpolate isolated missing callbacks between observed frames and keep the seek phase otherwise.
+      const anchors = presentationTimes.flatMap((time, index) => time === null ? [] : [{ index, ms: time * 1000 }]);
+      if (anchors.length >= 6 && anchors.length >= motionFrames.length * 0.7) {
+        const seekTimes = motionFrames.map((frame) => frame.timestampMs);
+        let next = 0;
+        for (let index = 0; index < motionFrames.length; index++) {
+          while (next < anchors.length - 1 && anchors[next].index < index) next++;
+          const after = anchors[next];
+          const before = anchors[Math.max(0, next - 1)];
+          const time = presentationTimes[index];
+          if (time !== null) {
+            motionFrames[index].timestampMs = time * 1000;
+          } else if (before.index < index && index < after.index) {
+            const t = (index - before.index) / (after.index - before.index);
+            motionFrames[index].timestampMs = before.ms + (after.ms - before.ms) * t;
+          } else {
+            const anchor = index < after.index ? after : anchors[anchors.length - 1];
+            const shift = anchor.ms - seekTimes[anchor.index];
+            motionFrames[index].timestampMs += shift;
+          }
+        }
+      } else if (motionFrames.length >= 6) {
         const t0 = motionFrames[0].timestampMs;
         const t1 = motionFrames[motionFrames.length - 1].timestampMs;
         const rawDt = (t1 - t0) / (motionFrames.length - 1);
@@ -560,46 +797,54 @@ export async function analyzeUploadedPitchWindows(
         }
       }
 
-      const localDom = localPoseGate.getDominantReleases();
+      // Use the decoded clock for both camera angles. Neither the wrist velocity
+      // nor the ball-flight search window should depend on the seek schedule.
+      const gestureGate = new PitcherPoseGate();
+      for (const { frameIndex, pose } of pitcherPoses) {
+        gestureGate.ingest(pose, motionFrames[frameIndex].timestampMs);
+      }
+      const localDom = gestureGate.getDominantReleases();
       const winReleases =
         localDom.length > 0
           ? localDom
           : (releaseEvents ?? []).filter(
               (r) => r.releaseMs >= win.startSec * 1000 - 200 && r.releaseMs <= win.endSec * 1000 + 200,
             );
+      if (catcherTemporalFirst && winReleases.length === 0) {
+        console.info(`[SmartScout] win=[${win.startSec.toFixed(2)}..${win.endSec.toFixed(2)}s] no distant pitcher release`);
+        continue;
+      }
+      let alternativeTracks: BallDetection[][] = [];
       let dets = extractFlyingBallTrackFromFrames(
-        motionFrames,
-        pw,
-        ph,
-        origW,
-        origH,
-        region,
-        winReleases.length > 0 ? winReleases : null,
+        motionFrames, pw, ph, origW, origH, region,
+        winReleases.length > 0 ? winReleases : null, cameraAngle, undefined, undefined,
+        (tracks) => { alternativeTracks = tracks; },
       );
       // Soft-pose fallback: if a slightly shifted pose peak blinded the release window, retry with body/pants exclusion only!
-      if (dets.length < 6 && winReleases.length > 0) {
-        dets = extractFlyingBallTrackFromFrames(motionFrames, pw, ph, origW, origH, region, null);
+      if (!catcherTemporalFirst && dets.length < 6 && winReleases.length > 0) {
+        dets = extractFlyingBallTrackFromFrames(
+          motionFrames, pw, ph, origW, origH, region, null, cameraAngle, undefined, undefined,
+          (tracks) => { alternativeTracks = tracks; },
+        );
       }
 
       console.info(
         `[SmartScout] win=[${win.startSec.toFixed(2)}..${win.endSec.toFixed(2)}s] uniqueFrames=${motionFrames.length} releases=${localDom.map((r) => `${Math.round(r.releaseMs)}ms(${r.score.toFixed(1)})`).join(',')} dets=${dets.length}`,
       );
 
-      if (dets.length >= 6) {
-        // 3-frame temporal diff first sees the ball ~0.5 frame after fingertip separation and loses it ~0.5 frame before mitt closure;
-        // if raw span is ultra-fast (335..395ms, e.g. 150+ km/h fastball), align first/last by ±0.5 frame (16.7ms) for exact physics.
-        const rawSpanMs = dets[dets.length - 1].timestampMs - dets[0].timestampMs;
+      const analyzeTemporalTrack = async (track: BallDetection[]): Promise<SmartAnalyzeResult | undefined> => {
+        if (track.length < 6) return;
+        const rawSpanMs = track[track.length - 1].timestampMs - track[0].timestampMs;
         const alignedDets =
           rawSpanMs >= 335 && rawSpanMs < 395
-            ? dets.map((d, idx) =>
+            ? track.map((d, idx) =>
                 idx === 0
                   ? { ...d, timestampMs: d.timestampMs - 16.7 }
-                  : idx === dets.length - 1
-                  ? { ...d, timestampMs: d.timestampMs + 16.7 }
-                  : d,
+                  : idx === track.length - 1
+                    ? { ...d, timestampMs: d.timestampMs + 16.7 }
+                    : d,
               )
-            : dets;
-
+            : track;
         const record = computeRealPitchFromDetections({
           detections: alignedDets,
           videoWidth: origW,
@@ -611,15 +856,111 @@ export async function analyzeUploadedPitchWindows(
           preferredPitchType,
           videoUrl,
           isFinalized: true,
+          adjustForSparseDetections: false,
         });
-        if (record) {
-          const catchSec = dets[dets.length - 1].timestampMs / 1000;
-          return { record, catchSec, source: 'temporal' };
+        if (!record) return;
+        if (catcherTemporalFirst) {
+          const releaseIndex = alignedDets.findIndex((sample) =>
+            sample.timestampMs === record.measurement?.releaseTimestampMs);
+          const releaseMs = track[Math.max(0, releaseIndex)].timestampMs;
+          const x = record.ribbonPath.startX * origW;
+          const y = record.ribbonPath.startY * origH;
+          if (!matchesDistantPitcherRelease(winReleases, releaseMs, x, y, Math.min(origW, origH))) return;
+          let armConfirmed = pitcherPoses.some(({ frameIndex, pose }) => {
+            const time = motionFrames[frameIndex].timestampMs;
+            return time >= releaseMs - 70 && time <= releaseMs + 35 && isNearPitcherRelease(pose, x, y, origH);
+          });
+          if (!armConfirmed && onScanPoseFrame) {
+            const width = Math.max(1, Math.round(pw * 0.268));
+            const height = Math.max(1, Math.round(ph * 0.43));
+            const left = Math.max(0, Math.min(pw - width, Math.round(x * pw / origW - width / 2)));
+            const top = Math.max(0, Math.min(ph - height, Math.round(y * ph / origH - height * 0.38)));
+            // The regular pose sampling alternates the two players. Recheck the
+            // intervening captured frames before rejecting a matched release.
+            const frames = motionFrames.filter(({ timestampMs }) =>
+              timestampMs >= releaseMs - 70 && timestampMs <= releaseMs + 35,
+            ).sort((a, b) => Math.abs(a.timestampMs - releaseMs) - Math.abs(b.timestampMs - releaseMs)).slice(0, 4);
+            for (const { gray, timestampMs, catcherPose: foreground } of frames) {
+              if (isCancelled()) return;
+              const pixels = new ImageData(width, height);
+              for (let row = 0; row < height; row++) {
+                for (let col = 0; col < width; col++) {
+                  const shade = gray[(row + top) * pw + col + left];
+                  const i = (row * width + col) * 4;
+                  pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = shade;
+                  pixels.data[i + 3] = 255;
+                }
+              }
+              try {
+                const bitmap = await createImageBitmap(pixels);
+                const pose = await onScanPoseFrame(bitmap, timestampMs, width, height);
+                const mapped = pose?.map(([px, py, confidence]) =>
+                  [(px + left) * origW / pw, (py + top) * origH / ph, confidence] as const,
+                ) ?? null;
+                if (isDistantPitcherPose(mapped, foreground ?? null, origH) && isNearPitcherRelease(mapped, x, y, origH)) {
+                  armConfirmed = true;
+                  break;
+                }
+              } catch {
+                // Other decoded frames may still show the throwing arm.
+              }
+            }
+          }
+          if (!armConfirmed) return;
         }
+        const stopMs = record.measurement?.catchTimestampMs ?? track[track.length - 1].timestampMs;
+        const catchIndex = catcherTemporalFirst ? alignedDets.findIndex((sample) => sample.timestampMs === stopMs) : -1;
+        const catchSec = stopMs / 1000;
+        const observationSec = catchIndex >= 0 ? track[catchIndex].timestampMs / 1000 : catchSec;
+        if (!(await hasPlausibleCatch(record, observationSec, true)) || isCancelled()) return;
+        return { record, catchSec, source: 'temporal' };
+      };
+
+      let candidate = await analyzeTemporalTrack(dets);
+      if (!candidate) {
+        for (const track of alternativeTracks.slice(0, 5)) {
+          if (isCancelled()) return [];
+          candidate = await analyzeTemporalTrack(track);
+          if (candidate) break;
+        }
+      }
+      if (!candidate && cameraAngle === 'behind_pitcher' && !checkpoints && (region || winReleases.length > 0)) {
+        const corridors = region ? [region] : [0.02, 0.2, 0.38, 0.56, 0.78].map((x) => ({
+          x, width: Math.min(0.22, 0.98 - x), y: 0.08, height: 0.7,
+        }));
+        // A low-arm delivery can pass through the foreground pose box during fingertip release.
+        // The narrow search retains release timing and checks the end against the pitcher pose again.
+        const focusedFrames = motionFrames.map((frame) => ({ ...frame, exclusion: null }));
+        for (const corridor of corridors) {
+          if (isCancelled()) return [];
+          let focusedAlternatives: BallDetection[][] = [];
+          const track = extractFlyingBallTrackFromFrames(
+            focusedFrames, pw, ph, origW, origH, corridor, winReleases, cameraAngle, undefined, 66.7,
+            (tracks) => { focusedAlternatives = tracks; },
+          );
+          let trial: SmartAnalyzeResult | undefined;
+          for (const proposal of [track, ...focusedAlternatives.slice(0, 3)]) {
+            if (isCancelled()) return [];
+            trial = await analyzeTemporalTrack(proposal);
+            if (trial) break;
+          }
+          if (trial && (trial.record.measurement?.detectionCount ?? 0) >
+                       (candidate?.record.measurement?.detectionCount ?? 0)) candidate = trial;
+        }
+      }
+      if (candidate) {
+        if (!collectAll) return [candidate];
+        remember(candidate);
       }
     }
 
-    return null;
+    if (!searchEntireClip && !collectAll && durationSec > 4.5 && !isCancelled()) {
+      hidden.pause();
+      hidden.removeAttribute('src');
+      hidden.load();
+      return await analyzeUploadedPitchWindows({ ...params, searchEntireClip: true }, ballObservations);
+    }
+    return results.sort((a, b) => a.catchSec - b.catchSec);
   } finally {
     hidden.pause();
     hidden.removeAttribute('src');

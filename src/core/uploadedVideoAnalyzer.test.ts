@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { pickPitchScanWindows } from './uploadedVideoAnalyzer';
+import { persistentBackgroundBins, pickPitchScanWindows } from './uploadedVideoAnalyzer';
 
 describe('pickPitchScanWindows', () => {
   it('locks onto steady pitching motion burst in a 9.8s video while ignoring idle start and tripod pan end', () => {
@@ -22,5 +22,30 @@ describe('pickPitchScanWindows', () => {
     expect(wins[0].preferYolo).toBe(true);
     expect(wins[0].startSec).toBeLessThan(2.0);
     expect(wins[0].endSec).toBeGreaterThan(2.9);
+  });
+});
+
+describe('persistentBackgroundBins', () => {
+  const frames = (point: (i: number) => [number, number], count = 22) =>
+    Array.from({ length: count }, (_, i) => {
+      const [x, width] = point(i);
+      return [{ x, y: 150, width, height: width, confidence: 0.6, timestampMs: i * 33.33 }];
+    });
+
+  it('removes a stable light with pixel jitter but keeps a shrinking ball in the same cell', () => {
+    expect(persistentBackgroundBins(frames((i) => [145 + i % 2, 7])).size).toBe(1);
+    expect(persistentBackgroundBins(frames((i) => [145 + i % 2, 11 - i * 0.3])).size).toBe(0);
+  });
+
+  it('keeps short bursts even when the apparent ball moves almost straight down the optical axis', () => {
+    expect(persistentBackgroundBins(frames((i) => [145 + i % 2, 6], 12)).size).toBe(0);
+  });
+
+  it('recognizes the same fixed object in separated groups of frames', () => {
+    const earlier = frames((i) => [145 + i % 2, 7], 3);
+    const later = frames((i) => [145 + i % 2, 7], 3)
+      .map(([point]) => [{ ...point, timestampMs: point.timestampMs + 1200 }]);
+    expect(persistentBackgroundBins(later).size).toBe(0);
+    expect(persistentBackgroundBins([...earlier, ...later]).size).toBe(1);
   });
 });

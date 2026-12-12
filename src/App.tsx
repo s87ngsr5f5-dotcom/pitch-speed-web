@@ -7,7 +7,7 @@ import {
 } from './types';
 import { deletePitchVideoClip, loadPitchVideoUrl } from './utils/pitchVideoStore';
 import { useModelCache } from './hooks/useModelCache';
-import { SmartScoutLiveCamera } from './components/SmartScoutLiveCamera';
+import { PITCH_DISTANCE_PRESETS, SmartScoutLiveCamera } from './components/SmartScoutLiveCamera';
 import { PitcherPoseGate } from './core/pitcherPoseGate';
 import { SmartScoutPitchPlayer } from './components/SmartScoutPitchPlayer';
 import { SmartScoutSessionView } from './components/SmartScoutSessionView';
@@ -17,7 +17,6 @@ import {
   SmartScoutPitchRecord,
   SmartScoutSession,
   getPitchTypeColor,
-  speakPitchResult,
 } from './data/smartScoutDefaultSessions';
 
 const SMARTSCOUT_SESSIONS_KEY = 'smartscout_sessions_v2';
@@ -34,7 +33,6 @@ export function App() {
     'track'
   );
   const [lightMode, setLightMode] = useState<boolean>(true);
-  const [voiceEnabled, setVoiceEnabled] = useState<boolean>(true);
   const [cameraAngle, setCameraAngle] = useState<'behind_pitcher' | 'behind_catcher'>(
     'behind_pitcher'
   );
@@ -76,8 +74,10 @@ export function App() {
   const poseReadyRef = useRef<boolean>(false);
   const poseBusyRef = useRef<boolean>(false);
   const isBusyRef = useRef<boolean>(false);
-  const pendingScanResolveRef = useRef<((det: BallDetection | null) => void) | null>(null);
-  const pendingPoseScanResolveRef = useRef<((kp: Array<[number, number, number]> | null) => void) | null>(null);
+  const scanRequestRef = useRef(0);
+  const scanRequestsRef = useRef(new Map<number, (detections: BallDetection[]) => void>());
+  const poseScanRequestRef = useRef(0);
+  const poseScanRequestsRef = useRef(new Map<number, (pose: Array<[number, number, number]> | null) => void>());
   // 投手骨架出手閘門（獨立 Worker 非阻塞執行，絕不拖慢球體偵測）
   const poseGateRef = useRef(new PitcherPoseGate());
   const lastPoseRequestTsRef = useRef(-1_000_000);
@@ -182,10 +182,8 @@ export function App() {
       } else if (msg.type === 'RESULT') {
         isBusyRef.current = false;
         setInferTimeMs(msg.inferTimeMs);
-        if (pendingScanResolveRef.current) {
-          const resolve = pendingScanResolveRef.current;
-          pendingScanResolveRef.current = null;
-          resolve(msg.detection);
+        if (msg.timestampMs !== undefined && msg.timestampMs < 0) {
+          scanRequestsRef.current.get(msg.timestampMs)?.(msg.candidates ?? (msg.detection ? [msg.detection] : []));
         } else {
           setLatestBall(msg.detection);
           setLatestCandidates(msg.candidates ?? (msg.detection ? [msg.detection] : []));
@@ -195,11 +193,7 @@ export function App() {
           }
         }
       } else if (msg.type === 'ERROR') {
-        if (pendingScanResolveRef.current) {
-          const resolve = pendingScanResolveRef.current;
-          pendingScanResolveRef.current = null;
-          resolve(null);
-        }
+        for (const resolve of scanRequestsRef.current.values()) resolve([]);
         fail(msg.message);
       }
     };
@@ -226,12 +220,11 @@ export function App() {
       if (m.type === 'READY') {
         poseReadyRef.current = true;
       } else if (m.type === 'POSE_RESULT') {
-        poseBusyRef.current = false;
-        if (pendingPoseScanResolveRef.current) {
-          const resolve = pendingPoseScanResolveRef.current;
-          pendingPoseScanResolveRef.current = null;
-          resolve(m.pose ?? null);
-        } else if (typeof m.timestampMs === 'number') {
+        if (typeof m.timestampMs !== 'number') return;
+        if (m.timestampMs < 0) {
+          poseScanRequestsRef.current.get(m.timestampMs)?.(m.pose ?? null);
+        } else {
+          poseBusyRef.current = false;
           if (m.timestampMs < lastPoseIngestTsRef.current - 100) poseGateRef.current.reset();
           lastPoseIngestTsRef.current = m.timestampMs;
           poseGateRef.current.ingest(m.pose ?? null, m.timestampMs);
@@ -246,8 +239,10 @@ export function App() {
 
     return () => {
       worker.terminate();
+      for (const resolve of scanRequestsRef.current.values()) resolve([]);
       workerRef.current = null;
       poseWorker.terminate();
+      for (const resolve of poseScanRequestsRef.current.values()) resolve(null);
       poseWorkerRef.current = null;
       poseReadyRef.current = false;
       poseBusyRef.current = false;
@@ -299,21 +294,29 @@ export function App() {
       timestampMs: number,
       origWidth: number,
       origHeight: number
-    ): Promise<BallDetection | null> => {
+    ): Promise<BallDetection[]> => {
       const w = workerRef.current;
       if (!w) {
         bitmap.close();
-        return Promise.resolve(null);
+        return Promise.resolve([]);
       }
-      return new Promise<BallDetection | null>((resolve) => {
-        pendingScanResolveRef.current = resolve;
+      return new Promise<BallDetection[]>((resolve) => {
+        const request = --scanRequestRef.current;
+        const finish = (detections: BallDetection[]) => {
+          window.clearTimeout(timeout);
+          scanRequestsRef.current.delete(request);
+          resolve(detections.map((det) => ({ ...det, timestampMs })));
+        };
+        const timeout = window.setTimeout(() => finish([]), 5000);
+        scanRequestsRef.current.set(request, finish);
         isBusyRef.current = true;
         try {
           w.postMessage(
             {
               type: 'INFER',
               bitmap,
-              timestampMs,
+              timestampMs: request,
+              offlineScan: true,
               origWidth,
               origHeight,
               detectAction: false,
@@ -323,18 +326,22 @@ export function App() {
         } catch {
           bitmap.close();
           isBusyRef.current = false;
-          pendingScanResolveRef.current = null;
-          resolve(null);
+          finish([]);
         }
       });
     },
     []
   );
 
+  const canSamplePose = useCallback(() => poseReadyRef.current && !poseBusyRef.current, []);
+
   const handlePoseFrame = useCallback(
     (bitmap: ImageBitmap, timestampMs: number, origWidth: number, origHeight: number) => {
       const pw = poseWorkerRef.current;
-      if (!pw || !poseReadyRef.current || poseBusyRef.current || !shouldRequestPose(timestampMs, 100)) {
+      // Buffered endpoint checks may take several frames. Keep sampling the next
+      // delivery while limiting live traffic to one pending frame.
+      const intervalMs = poseScanRequestsRef.current.size > 0 ? 125 : 50;
+      if (!pw || !poseReadyRef.current || poseBusyRef.current || !shouldRequestPose(timestampMs, intervalMs)) {
         bitmap.close();
         return;
       }
@@ -353,9 +360,10 @@ export function App() {
   const handleScanPoseFrame = useCallback(
     (
       bitmap: ImageBitmap,
-      timestampMs: number,
+      _timestampMs: number,
       origWidth: number,
-      origHeight: number
+      origHeight: number,
+      distantPitcher?: boolean
     ): Promise<Array<[number, number, number]> | null> => {
       const pw = poseWorkerRef.current;
       if (!pw || !poseReadyRef.current) {
@@ -363,20 +371,30 @@ export function App() {
         return Promise.resolve(null);
       }
       return new Promise((resolve) => {
-        pendingPoseScanResolveRef.current = resolve;
-        poseBusyRef.current = true;
+        const request = --poseScanRequestRef.current;
+        const finish = (pose: Array<[number, number, number]> | null) => {
+          window.clearTimeout(timeout);
+          poseScanRequestsRef.current.delete(request);
+          resolve(pose);
+        };
+        const timeout = window.setTimeout(() => finish(null), 5000);
+        poseScanRequestsRef.current.set(request, finish);
         try {
-          pw.postMessage({ type: 'POSE', bitmap, timestampMs, origWidth, origHeight }, [bitmap]);
+          pw.postMessage({ type: 'POSE', bitmap, timestampMs: request, origWidth, origHeight, distantPitcher }, [bitmap]);
         } catch {
           bitmap.close();
-          poseBusyRef.current = false;
-          pendingPoseScanResolveRef.current = null;
-          resolve(null);
+          finish(null);
         }
       });
     },
     []
   );
+
+  const attachLiveClip = useCallback((id: string, clip: { videoUrl?: string; videoClipId?: string }) => {
+    setSessions(previous => previous.map(session => ({
+      ...session, pitches: session.pitches.map(pitch => pitch.id === id ? { ...pitch, ...clip } : pitch),
+    })));
+  }, []);
 
   const handleNewMeasuredPitch = useCallback(
     (newPitchData: Omit<SmartScoutPitchRecord, 'id' | 'pitchNumber' | 'timestamp'>) => {
@@ -384,14 +402,13 @@ export function App() {
       const pad = (n: number) => String(n).padStart(2, '0');
       const dateStr = `${now.getFullYear()}/${pad(now.getMonth() + 1)}/${pad(now.getDate())}`;
       const timeStr = `${dateStr} ${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
-      const pitchId = `p-${Date.now()}`;
+      const pitchId = `p-${crypto.randomUUID()}`;
 
-      let targetSessId =
-        sessions.find((s) => s.date === dateStr && s.discipline === discipline)?.id ?? '';
-      let createdRecord: SmartScoutPitchRecord | null = null;
+      let targetSessId = '';
 
       setSessions((prev) => {
-        if (!prev.some((s) => s.id === targetSessId)) {
+        targetSessId = prev.find((s) => s.date === dateStr && s.discipline === discipline)?.id ?? '';
+        if (!targetSessId) {
           targetSessId = `session-${Date.now()}`;
           const record: SmartScoutPitchRecord = {
             ...newPitchData,
@@ -399,7 +416,6 @@ export function App() {
             pitchNumber: 1,
             timestamp: timeStr,
           };
-          createdRecord = record;
           const newSess: SmartScoutSession = {
             id: targetSessId,
             title: `${dateStr} 投球`,
@@ -421,7 +437,6 @@ export function App() {
             pitchNumber: nextNum,
             timestamp: timeStr,
           };
-          createdRecord = record;
           return {
             ...s,
             pitches: [...s.pitches, record],
@@ -432,12 +447,10 @@ export function App() {
       window.setTimeout(() => {
         setSelectedSessionId(targetSessId);
         setActivePlayerPitch({ sessionId: targetSessId, pitchId });
-        if (createdRecord) {
-          speakPitchResult(createdRecord, voiceEnabled);
-        }
       }, 40);
+      return pitchId;
     },
-    [cameraAngle, discipline, selectedSessionId, sessions, voiceEnabled]
+    [cameraAngle, discipline]
   );
 
   // 相機頁面僅顯示使用者當次實測到的最新球，不預載舊模板球
@@ -518,12 +531,13 @@ export function App() {
             cameraAngle={cameraAngle}
             discipline={discipline}
             distanceMeters={distanceMeters}
+            onDistanceChange={setDistanceMeters}
             isWorkerReady={workerStatus === 'ready'}
             workerError={workerError}
             isBusyRef={isBusyRef}
             latestBall={latestBall}
             latestCandidates={latestCandidates}
-            poseGate={poseGateRef.current}
+            poseGate={cameraAngle === 'behind_pitcher' ? poseGateRef.current : undefined}
             actionPhase={actionPhase}
             actionConfidence={actionConfidence}
             onBackToSession={() => setNavTab('sessions')}
@@ -534,9 +548,11 @@ export function App() {
             }}
             onFrame={handleFrame}
             onPoseFrame={handlePoseFrame}
+            canSamplePose={canSamplePose}
             onScanFrame={handleScanFrame}
             onScanPoseFrame={handleScanPoseFrame}
             onNewMeasuredPitch={handleNewMeasuredPitch}
+            onLiveClip={attachLiveClip}
             onChangePitchType={(pitchId, newType) => {
               if (activeUserSession) {
                 handleChangePitchType(activeUserSession.id, pitchId, newType);
@@ -665,26 +681,9 @@ export function App() {
               </div>
 
               <div className="flex items-center justify-between py-2 border-b border-slate-100">
-                <span className="text-sm font-bold text-slate-800">語音朗讀結果</span>
-                <button
-                  type="button"
-                  onClick={() => setVoiceEnabled((v) => !v)}
-                  className={`relative h-7 w-13 rounded-full transition ${
-                    voiceEnabled ? 'bg-[#0b72b9]' : 'bg-slate-400'
-                  }`}
-                >
-                  <span
-                    className={`absolute top-0.5 h-6 w-6 rounded-full bg-white shadow transition ${
-                      voiceEnabled ? 'left-6.5' : 'left-0.5'
-                    }`}
-                  />
-                </button>
-              </div>
-
-              <div className="flex items-center justify-between py-2 border-b border-slate-100">
                 <span className="text-sm font-bold text-slate-800">投球距離</span>
                 <div className="flex rounded-xl bg-slate-100 p-1 text-xs font-bold">
-                  {[18.44, 16.46, 14.02].map((d) => (
+                  {PITCH_DISTANCE_PRESETS.map(({ meters: d, display }) => (
                     <button
                       key={d}
                       type="button"
@@ -695,7 +694,7 @@ export function App() {
                           : 'text-slate-600'
                       }`}
                     >
-                      {d}m
+                      {display}m
                     </button>
                   ))}
                 </div>

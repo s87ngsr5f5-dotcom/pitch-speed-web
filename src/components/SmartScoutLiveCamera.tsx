@@ -1,3 +1,5 @@
+import type { MotionFrame } from '../core/motionBallTracker';
+import type { MotionTrackRequest, MotionTrackResponse } from '../workers/motion.worker';
 import { measureCheckpointFlight } from '../core/checkpointFlight';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -11,11 +13,14 @@ import {
 import {
   DEFAULT_TUNNEL_CONFIGS,
   MAX_PITCH_SAMPLE_GAP_MS,
+  bracketGloveContact,
+  clipAtGloveEntry,
 } from '../core/smartScoutEngine';
 import { BallDetection, PitchActionPhase, Point2D, TunnelBoxConfig } from '../types';
-import { PitcherPoseGate } from '../core/pitcherPoseGate';
+import { isDistantPitcherPose, isNearCatcherGlove, isNearPitcherRelease, isOutsideForegroundPlayer, matchesDistantPitcherRelease, PitcherPoseGate } from '../core/pitcherPoseGate';
 import {
   SteadyActivityProfiler,
+  persistentBackgroundBins,
   analyzeUploadedPitchWindows,
 } from '../core/uploadedVideoAnalyzer';
 import { savePitchVideoClip } from '../utils/pitchVideoStore';
@@ -54,6 +59,12 @@ function isFlightCorridorBall(
   return ny >= 0.08 && ny <= 0.78;
 }
 
+export const PITCH_DISTANCE_PRESETS = [
+  { label: '少棒', meters: 14, display: '14.0' },
+  { label: '青少棒', meters: 16.5, display: '16.5' },
+  { label: '成棒', meters: 18.44, display: '18.44' },
+] as const;
+const LIVE_WINDOW_MS = 1500;
 let lastSentTimestampMs = 0;
 const CHECKPOINTS_KEY = 'pitch-speed-checkpoints';
 const MIN_CHECKPOINT_DISTANCE = 0.08;
@@ -81,6 +92,7 @@ interface SmartScoutLiveCameraProps {
   cameraAngle: 'behind_pitcher' | 'behind_catcher';
   discipline: 'pitching' | 'hitting';
   distanceMeters: number;
+  onDistanceChange: (meters: number) => void;
   isWorkerReady: boolean;
   workerError?: string;
   isBusyRef: React.MutableRefObject<boolean>;
@@ -106,12 +118,13 @@ interface SmartScoutLiveCameraProps {
     width: number,
     height: number
   ) => void;
+  canSamplePose: () => boolean;
   onScanFrame: (
     bitmap: ImageBitmap,
     timestampMs: number,
     width: number,
     height: number
-  ) => Promise<BallDetection | null>;
+  ) => Promise<BallDetection[]>;
   onScanPoseFrame?: (
     bitmap: ImageBitmap,
     timestampMs: number,
@@ -120,7 +133,8 @@ interface SmartScoutLiveCameraProps {
   ) => Promise<Array<[number, number, number]> | null>;
   onNewMeasuredPitch: (
     pitch: Omit<SmartScoutPitchRecord, 'id' | 'pitchNumber' | 'timestamp'>
-  ) => void;
+  ) => string;
+  onLiveClip: (id: string, clip: { videoUrl?: string; videoClipId?: string }) => void;
   onChangePitchType: (pitchId: string, newType: string) => void;
 }
 
@@ -129,6 +143,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
   cameraAngle,
   discipline,
   distanceMeters,
+  onDistanceChange,
   isWorkerReady,
   workerError,
   isBusyRef,
@@ -141,10 +156,12 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
   onDeletePitch,
   onFrame,
   onPoseFrame,
+  canSamplePose,
   onScanFrame,
   onScanPoseFrame,
   onNewMeasuredPitch,
   onChangePitchType,
+  onLiveClip,
 }) => {
   const videoRef = useRef<VideoWithRVFC | null>(null);
   const liveStreamRef = useRef<MediaStream | null>(null);
@@ -158,6 +175,8 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [cameraRequested, setCameraRequested] = useState(false);
   const [hasLiveCamera, setHasLiveCamera] = useState<boolean>(false);
+  const readyRef = useRef(isWorkerReady);
+  readyRef.current = isWorkerReady;
   const [cameraFps, setCameraFps] = useState<number>(60);
   const [autoRecordLeftSec, setAutoRecordLeftSec] = useState<number | null>(null);
   const [uploadedVideoUrl, setUploadedVideoUrl] = useState<string | null>(null);
@@ -180,9 +199,30 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
   const [progress, setProgress] = useState<number>(1);
   const [isAnimatingRibbon, setIsAnimatingRibbon] = useState<boolean>(false);
   const [liveTrackDots, setLiveTrackDots] = useState<BallDetection[]>([]);
-  const displayPitch =
-    currentPitch && currentPitch.id !== dismissedPitchId ? currentPitch : null;
+  const [uploadedPitches, setUploadedPitches] = useState<{ pitch: SmartScoutPitchRecord; catchSec: number }[]>([]);
+  const [uploadedPitchIndex, setUploadedPitchIndex] = useState(0);
+  const shownPitch = uploadedVideoUrl ? uploadedPitches[uploadedPitchIndex]?.pitch ?? currentPitch : currentPitch;
+  const displayPitch = shownPitch && shownPitch.id !== dismissedPitchId ? shownPitch : null;
+  const selectUploadedPitch = (index: number) => {
+    const video = videoRef.current;
+    const candidate = uploadedPitches[index];
+    if (!video || !candidate) return;
+    video.pause();
+    setUploadedPitchIndex(index);
+    setDismissedPitchId(null);
+    setProgress(1);
+    suppressSeekResetRef.current = Math.abs(video.currentTime - candidate.catchSec) > 0.003;
+    if (suppressSeekResetRef.current) video.currentTime = candidate.catchSec;
+  };
 
+  const lastLiveCatchMsRef = useRef(-Infinity);
+  const lastPoseScanMsRef = useRef(-Infinity);
+  const liveBallEvidenceRef = useRef<BallDetection[][]>([]);
+  const provisionalLiveReleaseRef = useRef<number | undefined>(undefined);
+  const liveMotionRef = useRef({ frames: [] as MotionFrame[], width: 0, height: 0 });
+  const motionWorkerRef = useRef<Worker | null>(null);
+  const motionRequestId = useRef(0);
+  const motionRequests = useRef(new Map<number, (tracks: BallDetection[][]) => void>());
   const rafRef = useRef<number | null>(null);
   const detectedInFileRef = useRef(0);
   const measuredInFileRef = useRef(0);
@@ -190,9 +230,8 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
   const activeTrackRef = useRef<BallDetection[]>([]);
   const flushTimerRef = useRef<number | null>(null);
   const sentTimestampsRef = useRef(new Set<number>());
-  // 滾動 90 幀靜態背景抑制器（14px 格點）：同一位置反覆亮 >= 5 次一律判為球場燈光／招牌，絕不當成棒球
-  const staticBinWindowRef = useRef<number[]>([]);
-  const staticBinCountsRef = useRef<Map<number, number>>(new Map());
+  // 用近期球點的位置和尺寸變化識別固定背景亮點。
+  const recentBallFramesRef = useRef<BallDetection[][]>([]);
   // 極輕量 120px 穩態動作偵測器 + YOLO 種子時間（供 1.0x 原速播完後 1–2 秒精準零掉幀鎖定球路）
   const activityProfilerRef = useRef(new SteadyActivityProfiler());
   const yoloSeedTimesRef = useRef<number[]>([]);
@@ -207,6 +246,10 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
   const [fileCheckpoints, setFileCheckpoints] = useState<TunnelBoxConfig | null>(null);
   const [calibrationTime, setCalibrationTime] = useState(0);
   const [calibration, setCalibration] = useState<{ release?: Point2D } | null>(null);
+  const [calibratedDistanceInput, setCalibratedDistanceInput] = useState('');
+  const calibratedDistance = Number(calibratedDistanceInput);
+  const calibratedFlightDistance = calibratedDistance > 0 && Number.isFinite(calibratedDistance)
+    ? calibratedDistance : distanceMeters - 1.75;
   const calibrating = calibration !== null;
   const checkpoints = uploadedVideoUrl
     ? fileCheckpoints ?? DEFAULT_TUNNEL_CONFIGS[cameraAngle]
@@ -346,54 +389,20 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
         return;
       }
 
-      // 強制優先鎖定 60fps 高幀率（支援 iOS Safari / Android Chrome / 筆電高幀率鏡頭）
-      const tryConstraints: MediaStreamConstraints[] = [
-        {
-          video: {
-            facingMode: { exact: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { exact: 60 },
-          },
-          audio: false,
-        },
-        {
-          video: {
-            facingMode: { exact: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { min: 50, ideal: 60 },
-          },
-          audio: false,
-        },
-        {
+      try {
+        activeStream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { exact: 60 },
+            width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 },
           },
           audio: false,
-        },
-        {
-          video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-            frameRate: { ideal: 60 },
-          },
-          audio: false,
-        },
-        { video: true, audio: false },
-      ];
-
-      for (const c of tryConstraints) {
-        try {
-          activeStream = await navigator.mediaDevices.getUserMedia(c);
-          break;
-        } catch {
-          // fallback
+        });
+      } catch {
+        if (!cancelled) {
+          setHasLiveCamera(false);
+          setCaptureMessage('無法使用鏡頭，請確認相機權限後重試。');
         }
+        return;
       }
 
       if (cancelled) {
@@ -410,11 +419,6 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
       liveStreamRef.current = activeStream;
       const vTrack = activeStream.getVideoTracks()[0];
       if (vTrack) {
-        try {
-          await vTrack.applyConstraints({ frameRate: { ideal: 60 } });
-        } catch {
-          // ignore if hardware locks fps
-        }
         const actualFps = Math.round(vTrack.getSettings()?.frameRate ?? 60);
         if (actualFps > 0) setCameraFps(actualFps);
       }
@@ -466,6 +470,47 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     };
   }, [cameraRequested, startFreshLiveRecorder, uploadedVideoUrl]);
 
+  useEffect(() => {
+    const pending = motionRequests.current;
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('../workers/motion.worker.ts', import.meta.url), { type: 'module' });
+    } catch {
+      return;
+    }
+    motionWorkerRef.current = worker;
+    worker.onmessage = ({ data }: MessageEvent<MotionTrackResponse>) => {
+      pending.get(data.id)?.([data.detections, ...data.alternatives]);
+    };
+    const dispose = () => {
+      worker.terminate();
+      motionWorkerRef.current = null;
+      for (const finish of pending.values()) finish([]);
+    };
+    worker.onerror = dispose;
+    return dispose;
+  }, []);
+
+  const scanLiveMotion = useCallback((includeAlternatives: boolean, ...args: MotionTrackRequest['args']): Promise<BallDetection[][]> => {
+    const worker = motionWorkerRef.current;
+    if (!worker) return Promise.resolve([]);
+    const id = ++motionRequestId.current;
+    return new Promise((resolve) => {
+      const finish = (tracks: BallDetection[][]) => {
+        window.clearTimeout(timeout);
+        motionRequests.current.delete(id);
+        resolve(tracks);
+      };
+      const timeout = window.setTimeout(() => finish([]), 5000);
+      motionRequests.current.set(id, finish);
+      try {
+        worker.postMessage({ id, args, includeAlternatives } satisfies MotionTrackRequest);
+      } catch {
+        finish([]);
+      }
+    });
+  }, []);
+
   // 2. 以 requestVideoFrameCallback 擷取 ImageBitmap 送入 Web Worker 即時偵測
   useEffect(() => {
     const video = videoRef.current;
@@ -476,8 +521,19 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     let rafId: number | null = null;
     let lastMediaTime = -1;
     let timestampOffset: number | null = null;
+    let lastLivePoseMediaTime = -Infinity;
+    let lastEvidenceScanTime = -Infinity;
+    let lastPoseHintMs = -Infinity;
+    let lastUnseededScanTime = -Infinity;
+    const verifyingLiveAnchors = new Set<number>();
+    let creatingLivePoseBitmap = false;
+    let cameraReader: ReadableStreamDefaultReader<VideoFrame> | null = null;
+    let cameraBranch: MediaStreamTrack | null = null;
+    let trackFramesUnavailable = false;
     const sentTimestamps = sentTimestampsRef.current;
     const fallbackCanvas = document.createElement('canvas');
+    const liveCanvas = document.createElement('canvas');
+    const liveContext = liveCanvas.getContext('2d', { willReadFrequently: true });
     const resetSource = () => {
       if (suppressSeekResetRef.current) {
         suppressSeekResetRef.current = false;
@@ -485,14 +541,22 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
       }
       smartScanTokenRef.current += 1;
       timestampOffset = null;
+      lastLivePoseMediaTime = -Infinity;
+      lastEvidenceScanTime = -Infinity;
+      lastPoseHintMs = -Infinity;
+      lastUnseededScanTime = -Infinity;
       timestampOffsetRef.current = null;
       lastMediaTime = -1;
       sentTimestamps.clear();
-      staticBinWindowRef.current = [];
-      staticBinCountsRef.current.clear();
+      recentBallFramesRef.current = [];
       activityProfilerRef.current.reset();
       yoloSeedTimesRef.current = [];
       lastMeasuredCatchSecRef.current = null;
+      liveMotionRef.current = { frames: [], width: 0, height: 0 };
+      lastLiveCatchMsRef.current = -Infinity;
+      lastPoseScanMsRef.current = -Infinity;
+      liveBallEvidenceRef.current = [];
+      provisionalLiveReleaseRef.current = undefined;
       poseGate?.reset();
       resetTrack();
     };
@@ -513,7 +577,345 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
       activityProfilerRef.current.sample(video, mediaTimeSec);
     };
 
-    const captureBitmap = async () => {
+    const captureLiveMotion = (mediaTime: number, source: HTMLVideoElement | VideoFrame = video) => {
+      if (uploadedVideoUrl || !liveContext || !liveStreamRef.current || discipline !== 'pitching' ||
+          choosingRegion || calibrating || video.paused || video.readyState < 2 ||
+          !video.videoWidth || !video.videoHeight) return;
+      const timestampMs = mediaTime * 1000;
+      const scale = Math.min(1, 540 / Math.min(video.videoWidth, video.videoHeight));
+      const width = Math.round(video.videoWidth * scale);
+      const height = Math.round(video.videoHeight * scale);
+      if (liveCanvas.width !== width || liveCanvas.height !== height) {
+        liveCanvas.width = width;
+        liveCanvas.height = height;
+        liveMotionRef.current = { frames: [], width, height };
+      }
+      const { frames } = liveMotionRef.current;
+      // Keep every unique camera frame at 30 fps, even if presentation intervals vary.
+      const minimumStep = cameraFps <= 40 && typeof video.requestVideoFrameCallback === 'function' ? 1 : 27;
+      if (frames.length && timestampMs - frames[frames.length - 1].timestampMs < minimumStep) return;
+      liveContext.drawImage(source, 0, 0, width, height);
+      const rgba = liveContext.getImageData(0, 0, width, height).data;
+      const gray = new Uint8Array(width * height);
+      for (let i = 0, j = 0; i < gray.length; i++, j += 4) {
+        gray[i] = (77 * rgba[j] + 150 * rgba[j + 1] + 29 * rgba[j + 2]) >> 8;
+      }
+      frames.push({
+        timestampMs,
+        gray,
+        exclusion: cameraAngle === 'behind_pitcher' && timestampOffset !== null
+          ? poseGate?.getLatestExclusion(timestampMs + timestampOffset)
+          : null,
+      });
+      while (frames.length && timestampMs - frames[0].timestampMs > 2 * LIVE_WINDOW_MS + 300) frames.shift();
+      timestampOffset ??= lastSentTimestampMs + 1 - timestampMs;
+      timestampOffsetRef.current = timestampOffset;
+      if (!readyRef.current) return;
+      const offset = timestampOffset;
+      const behindCatcher = cameraAngle === 'behind_catcher';
+      if (!behindCatcher && onPoseFrame && !creatingLivePoseBitmap && canSamplePose() &&
+          timestampMs - lastLivePoseMediaTime >= 50) {
+        const w = video.videoWidth, h = video.videoHeight;
+        creatingLivePoseBitmap = true;
+        lastLivePoseMediaTime = timestampMs;
+        void createImageBitmap(liveCanvas).then((bitmap) => {
+          if (stopped || offset !== timestampOffset) bitmap.close();
+          else onPoseFrame(bitmap, timestampMs + offset, w, h);
+        }).catch(() => {}).finally(() => { creatingLivePoseBitmap = false; });
+      }
+      if (!behindCatcher && timestampMs - lastLiveCatchMsRef.current < 1150) return;
+      const release = behindCatcher ? undefined : poseGate?.getDominantReleases().find((event) =>
+        event.releaseMs > lastPoseScanMsRef.current &&
+        timestampMs + offset - event.releaseMs >= LIVE_WINDOW_MS &&
+        timestampMs + offset - event.releaseMs <= LIVE_WINDOW_MS + 250);
+      const provisional = provisionalLiveReleaseRef.current;
+      const provisionalAge = provisional === undefined ? Infinity : timestampMs + offset - provisional;
+      const provisionalSeed = provisionalAge >= LIVE_WINDOW_MS && provisionalAge <= LIVE_WINDOW_MS + 250
+        ? provisional : undefined;
+      if (provisionalAge > LIVE_WINDOW_MS + 250) provisionalLiveReleaseRef.current = undefined;
+      const hintTime = !behindCatcher && !release && provisionalSeed === undefined && !manualCheckpoints && verifyingLiveAnchors.size === 0
+        ? poseGate?.findBufferedReleaseHint(
+            Math.max(lastPoseHintMs + 800, timestampMs + offset - LIVE_WINDOW_MS - 300),
+            timestampMs + offset - LIVE_WINDOW_MS,
+          )
+        : undefined;
+      const w = video.videoWidth, h = video.videoHeight;
+      const shortSide = Math.min(w, h);
+      let evidence: [BallDetection, BallDetection] | undefined;
+      if (!release && provisionalSeed === undefined && hintTime === undefined) {
+        if (verifyingLiveAnchors.size > 0) return;
+        const clock = timestampMs + offset;
+        const observed = liveBallEvidenceRef.current.flat();
+        for (const first of observed) {
+          const age = clock - first.timestampMs;
+          if (first.timestampMs <= lastEvidenceScanTime || age < 1450 || age > 1650) continue;
+          const second = observed.find((sample) => {
+            const gap = sample.timestampMs - first.timestampMs;
+            const travel = Math.hypot(sample.x - first.x, sample.y - first.y);
+            return gap >= 60 && gap <= 410 && travel >= shortSide * 0.035 && travel <= shortSide * 0.38;
+          });
+          if (second) {
+            evidence = [first, second];
+            break;
+          }
+        }
+        if (!evidence && (timestampMs - lastUnseededScanTime < (behindCatcher ? 1050 : 550) ||
+            timestampMs - frames[0].timestampMs < (behindCatcher ? 2900 : 850))) return;
+      }
+      const seedTime = release?.releaseMs ?? provisionalSeed ?? hintTime ?? evidence?.[0].timestampMs;
+      const anchor = seedTime === undefined ? timestampMs - LIVE_WINDOW_MS
+        : seedTime - offset - (evidence ? 150 : 0);
+      if (lastLiveCatchMsRef.current >= anchor + 150 && lastLiveCatchMsRef.current <= anchor + 1200) return;
+      if (verifyingLiveAnchors.size >= 2 ||
+          [...verifyingLiveAnchors].some((pending) => Math.abs(pending - anchor) < 800)) return;
+      if (provisionalSeed !== undefined) provisionalLiveReleaseRef.current = undefined;
+      if (seedTime === undefined) lastUnseededScanTime = timestampMs;
+      else if (release) lastPoseScanMsRef.current = seedTime;
+      else if (hintTime !== undefined) lastPoseHintMs = hintTime;
+      else if (evidence) lastEvidenceScanTime = seedTime + 450;
+      const quickScan = seedTime === undefined && !behindCatcher;
+      const windowFrames = frames.filter((frame) => quickScan
+        ? frame.timestampMs >= timestampMs - 1350
+        : Math.abs(frame.timestampMs - anchor) <= LIVE_WINDOW_MS);
+      const releaseEvents = release ? [{ ...release, releaseMs: anchor }] : undefined;
+      let scanRegion = region;
+      if (manualCheckpoints && !scanRegion) {
+        const { releaseBox, strikeZoneBox } = manualCheckpoints;
+        const x = Math.max(0, Math.min(releaseBox.cx - releaseBox.width / 2, strikeZoneBox.cx - strikeZoneBox.width / 2) - 0.04);
+        const y = Math.max(0, Math.min(releaseBox.cy - releaseBox.height / 2, strikeZoneBox.cy - strikeZoneBox.height / 2) - 0.04);
+        const right = Math.min(1, Math.max(releaseBox.cx + releaseBox.width / 2, strikeZoneBox.cx + strikeZoneBox.width / 2) + 0.04);
+        const bottom = Math.min(1, Math.max(releaseBox.cy + releaseBox.height / 2, strikeZoneBox.cy + strikeZoneBox.height / 2) + 0.04);
+        scanRegion = { x, y, width: right - x, height: bottom - y };
+      }
+      verifyingLiveAnchors.add(anchor);
+      void (async () => {
+          if (stopped || offset !== timestampOffset ||
+              (lastLiveCatchMsRef.current >= anchor + 150 && lastLiveCatchMsRef.current <= anchor + 1200)) return;
+          const poseBitmap = (frame: MotionFrame, x0: number, y0: number, bitmapWidth: number, bitmapHeight: number) => {
+            const image = new ImageData(bitmapWidth, bitmapHeight);
+            for (let row = 0; row < bitmapHeight; row++) {
+              for (let col = 0; col < bitmapWidth; col++) {
+                const value = frame.gray[(y0 + row) * width + x0 + col];
+                const index = (row * bitmapWidth + col) * 4;
+                image.data[index] = image.data[index + 1] = image.data[index + 2] = value;
+                image.data[index + 3] = 255;
+              }
+            }
+            return createImageBitmap(image);
+          };
+          const fullPoses = new Map<number, ReturnType<NonNullable<typeof onScanPoseFrame>>>();
+          const scanFullPose = (frame: MotionFrame) => {
+            const cached = fullPoses.get(frame.timestampMs);
+            if (cached) return cached;
+            const result = poseBitmap(frame, 0, 0, width, height)
+              .then((bitmap) => onScanPoseFrame!(bitmap, frame.timestampMs, width, height))
+              .catch(() => null);
+            fullPoses.set(frame.timestampMs, result);
+            return result;
+          };
+          const catcherGate = new PitcherPoseGate();
+          let scanFrames = windowFrames;
+          let scanReleases = releaseEvents;
+          if (behindCatcher && !manualCheckpoints && onScanPoseFrame) {
+            const mapped: MotionFrame[] = [];
+            const columns = [0.37, 0.57, 0.17];
+            let column = columns[0];
+            let catcherPose: MotionFrame['catcherPose'] = null;
+            let lastPoseMs = -Infinity;
+            const cropWidth = Math.round(width * 0.268);
+            const cropHeight = Math.round(height * 0.43);
+            const top = Math.round(height * 0.12);
+            for (const frame of windowFrames) {
+              if (stopped || offset !== timestampOffset) return;
+              if (frame.timestampMs - lastPoseMs >= 49 && frame.timestampMs >= anchor - 850) {
+                lastPoseMs = frame.timestampMs;
+                catcherPose = await scanFullPose(frame);
+                if (frame.timestampMs <= anchor + 550) {
+                  let pitcher = null;
+                  for (const left of [column, ...columns.filter((x) => x !== column)]) {
+                    const x = Math.round(width * left);
+                    const bitmap = await poseBitmap(frame, x, top, cropWidth, cropHeight);
+                    const pose = await onScanPoseFrame(bitmap, frame.timestampMs, cropWidth, cropHeight);
+                    const candidate = pose?.map(([px, py, confidence]) => [px + x, py + top, confidence] as const) ?? null;
+                    if (isDistantPitcherPose(candidate, catcherPose, height)) {
+                      pitcher = candidate;
+                      column = left;
+                      break;
+                    }
+                  }
+                  catcherGate.ingest(pitcher?.map(([x, y, confidence]) =>
+                    [x * w / width, y * h / height, confidence] as const) ?? null, frame.timestampMs);
+                }
+              }
+              mapped.push({
+                ...frame,
+                exclusion: catcherGate.getLatestExclusion(frame.timestampMs),
+                catcherPose: catcherPose?.map(([x, y, confidence]) =>
+                  [x * w / width, y * h / height, confidence] as const) ?? null,
+              });
+            }
+            scanReleases = catcherGate.getDominantReleases();
+            if (!mapped.length || !scanReleases.length || stopped || offset !== timestampOffset) return;
+            scanFrames = mapped;
+          }
+          const tracks = await scanLiveMotion(true, scanFrames, width, height, w, h, scanRegion, scanReleases, cameraAngle);
+          if (stopped || offset !== timestampOffset) return;
+          const orderByRelease = (candidates: BallDetection[][]) => {
+            const usable = candidates.filter((track) => track.length >= 8);
+            if (quickScan && !manualCheckpoints) {
+              const shrinkage = (track: BallDetection[]) => {
+                const start = track[0], end = track[track.length - 1];
+                return Math.min(4, Math.max(start.width, start.height) / Math.max(end.width, end.height, 1));
+              };
+              usable.sort((a, b) => shrinkage(b) - shrinkage(a));
+            } else if (release) {
+              usable.sort((a, b) => Math.abs(a[0].timestampMs - anchor) - Math.abs(b[0].timestampMs - anchor));
+            }
+            return usable;
+          };
+          async function* candidateTracks() {
+            yield* orderByRelease(tracks);
+            // A false pose peak can still produce a long foreground track.
+            // Retry the buffered frames when all guided tracks fail endpoint checks.
+            if (!behindCatcher && releaseEvents?.length && tracks.some((track) => track.length >= 8) &&
+                !stopped && offset === timestampOffset) {
+              yield* orderByRelease(await scanLiveMotion(true, windowFrames, width, height, w, h, scanRegion, undefined, cameraAngle));
+            }
+          }
+          if (manualCheckpoints) {
+            for await (const track of candidateTracks()) {
+              if (stopped || offset !== timestampOffset) return;
+              if (track.length < 8) continue;
+              const result = measureCheckpointFlight(track, manualCheckpoints, w, h, calibratedFlightDistance);
+              if (!result || result.arrivalTimestampMs <= lastLiveCatchMsRef.current + 1050) continue;
+              lastLiveCatchMsRef.current = result.arrivalTimestampMs;
+              setCaptureMessage(`平均球速約 ${result.averageKmh.toFixed(1)} km/h（影格範圍 ${result.minKmh.toFixed(1)}–${result.maxKmh.toFixed(1)} km/h）`);
+              resetTrack();
+              break;
+            }
+            return;
+          }
+          if (!onScanPoseFrame) return;
+          const frameTimesMs = windowFrames.map((frame) => frame.timestampMs);
+          for await (const detections of candidateTracks()) {
+            if (evidence && !evidence.every((sample) => detections.some((point) =>
+              Math.abs(point.timestampMs + offset - sample.timestampMs) <= 55 &&
+              Math.hypot(point.x - sample.x, point.y - sample.y) <= shortSide * 0.045,
+            ))) continue;
+            const params = {
+              detections, videoWidth: w, videoHeight: h, cameraAngle, discipline, distanceMeters,
+              preferredPitchType: selectedPitchType, isFinalized: true, adjustForSparseDetections: false,
+            };
+            let record = computeRealPitchFromDetections(params);
+            if (!record || !record.measurement || record.measurement.detectionCount < 8) continue;
+            let catchMs = record.measurement.catchTimestampMs ?? timestampMs;
+            if (quickScan && timestampMs - catchMs > 700) continue;
+            if (quickScan && !manualCheckpoints) {
+              const first = detections[0];
+              const last = detections[detections.length - 1];
+              if (Math.max(first.width, first.height) < Math.max(last.width, last.height) * 1.35) continue;
+            }
+            if (catchMs <= lastLiveCatchMsRef.current + 1050 || timestampMs - catchMs < 199) continue;
+            // Check for the raised glove before the endpoint as well as the arrival frame.
+            // A few frames of glove follow-through can be included in the proposed track.
+            const nearArrival = windowFrames.filter((frame) =>
+              frame.timestampMs >= catchMs - 145 && frame.timestampMs <= catchMs + 30,
+            ).sort((a, b) => Math.abs(a.timestampMs - (catchMs - 35)) - Math.abs(b.timestampMs - (catchMs - 35)))
+              .slice(0, quickScan ? 3 : 6);
+            const x = record.ribbonPath.endX * width;
+            const y = record.ribbonPath.endY * height;
+            const side = Math.round(Math.min(width, height) * 0.24);
+            const left = Math.max(0, Math.min(width - side, Math.round(x - side / 2)));
+            const top = Math.max(0, Math.min(height - side, Math.round(y - side / 2)));
+            let reachedGlove = false;
+            for (const frame of nearArrival) {
+              if (stopped || offset !== timestampOffset) return;
+              try {
+                const glovePose = behindCatcher ? await scanFullPose(frame) : await poseBitmap(frame, left, top, side, side)
+                  .then((crop) => onScanPoseFrame(crop, frame.timestampMs, side, side));
+                const gloveLeft = behindCatcher ? 0 : left;
+                const gloveTop = behindCatcher ? 0 : top;
+                const gloveScale = behindCatcher ? height : side;
+                if (!isNearCatcherGlove(glovePose, x - gloveLeft, y - gloveTop, gloveScale)) continue;
+                if (!behindCatcher && !isOutsideForegroundPlayer(await scanFullPose(frame), x, y)) continue;
+
+                // A moving glove can extend the apparent track after reception.
+                // Locate its first close contact followed by another sample in the glove area.
+                const nearWrist = (point: BallDetection, radius: number) => isNearCatcherGlove(
+                  glovePose, point.x * width / w - gloveLeft, point.y * height / h - gloveTop, gloveScale, radius,
+                );
+                const contactTrack = behindCatcher ? null : bracketGloveContact(detections, catchMs, nearWrist) ??
+                  clipAtGloveEntry(detections, catchMs, frameTimesMs, nearWrist);
+                if (contactTrack) {
+                  const contact = computeRealPitchFromDetections({ ...params, detections: contactTrack });
+                  if (!contact?.measurement || contact.measurement.detectionCount < 8) continue;
+                  record = contact;
+                  catchMs = contact.measurement.catchTimestampMs ?? contactTrack[contactTrack.length - 1].timestampMs;
+                }
+                reachedGlove = true;
+                break;
+              } catch {
+                // A neighboring frame can show the glove when the arrival frame is blurred.
+              }
+            }
+            if (!reachedGlove) continue;
+            const releaseMs = record.measurement?.releaseTimestampMs;
+            if (releaseMs === undefined) continue;
+            const startX = record.ribbonPath.startX * width;
+            const startY = record.ribbonPath.startY * height;
+            if (behindCatcher && !matchesDistantPitcherRelease(
+              scanReleases ?? [], releaseMs, startX * w / width, startY * h / height, shortSide,
+            )) continue;
+            // Motion detection can start after the ball first separates.
+            // Inspect nearby source frames for the arm before accepting that start.
+            const releaseFrames = windowFrames.filter((frame) =>
+              frame.timestampMs >= releaseMs - 100 && frame.timestampMs <= releaseMs + 40,
+            ).sort((a, b) => Math.abs(a.timestampMs - releaseMs) - Math.abs(b.timestampMs - releaseMs)).slice(0, 6);
+            let releaseVerified = false;
+            for (const frame of releaseFrames) {
+              if (stopped || offset !== timestampOffset) return;
+              try {
+                const pitcher = await scanFullPose(frame);
+                if (!behindCatcher && isNearPitcherRelease(pitcher, startX, startY, height)) {
+                  releaseVerified = true;
+                  break;
+                }
+                const pitchWidth = Math.round(Math.min(width, height) * (behindCatcher ? 0.24 : 0.64));
+                const pitchHeight = Math.round(Math.min(width, height) * (behindCatcher ? 0.30 : 0.85));
+                const pitchLeft = Math.max(0, Math.min(width - pitchWidth, Math.round(startX - pitchWidth / 2)));
+                const pitchTop = Math.max(0, Math.min(height - pitchHeight, Math.round(startY - pitchHeight * 0.44)));
+                const crop = await poseBitmap(frame, pitchLeft, pitchTop, pitchWidth, pitchHeight);
+                const arm = await onScanPoseFrame(crop, frame.timestampMs, pitchWidth, pitchHeight);
+                if ((!behindCatcher || isDistantPitcherPose(arm, pitcher, height)) &&
+                    isNearPitcherRelease(arm, startX - pitchLeft, startY - pitchTop, height)) {
+                  releaseVerified = true;
+                  break;
+                }
+              } catch {
+                // Try the other buffered release frame if pose inference failed.
+              }
+            }
+            if (!releaseVerified) continue;
+            if (stopped || offset !== timestampOffset ||
+                catchMs <= lastLiveCatchMsRef.current + 1050 ||
+                (lastLiveCatchMsRef.current >= anchor + 150 && lastLiveCatchMsRef.current <= anchor + 1200)) return;
+            lastLiveCatchMsRef.current = catchMs;
+            resetTrack();
+            setDismissedPitchId(null);
+            setProgress(1);
+            setCaptureMessage('');
+            const pitchId = onNewMeasuredPitch(record);
+            void finalizeAndSaveLiveClip().then((clip) => {
+              if (clip.videoUrl) onLiveClip(pitchId, clip);
+            });
+            break;
+          }
+      })().catch(() => {
+        if (!stopped && offset === timestampOffset) setCaptureMessage('暫時無法確認球路，請再投一球。');
+      }).finally(() => verifyingLiveAnchors.delete(anchor));
+    };
+
+    const captureBitmap = async (source: HTMLVideoElement | VideoFrame) => {
       if (region) {
         const cropWidth = Math.max(1, Math.round(region.width * video.videoWidth));
         const cropHeight = Math.max(1, Math.round(region.height * video.videoHeight));
@@ -521,30 +923,31 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
         if (fallbackCanvas.height !== cropHeight) fallbackCanvas.height = cropHeight;
         const ctx = fallbackCanvas.getContext('2d');
         if (!ctx) throw new Error('Cannot crop video frame');
-        ctx.drawImage(video, region.x * video.videoWidth, region.y * video.videoHeight,
+        ctx.drawImage(source, region.x * video.videoWidth, region.y * video.videoHeight,
           region.width * video.videoWidth, region.height * video.videoHeight,
           0, 0, fallbackCanvas.width, fallbackCanvas.height);
         return createImageBitmap(fallbackCanvas);
       }
       try {
-        return await createImageBitmap(video);
+        return await createImageBitmap(source);
       } catch {
         fallbackCanvas.width = video.videoWidth;
         fallbackCanvas.height = video.videoHeight;
         const context = fallbackCanvas.getContext('2d');
         if (!context) throw new Error('Cannot capture video frame');
-        context.drawImage(video, 0, 0);
+        context.drawImage(source, 0, 0);
         return createImageBitmap(fallbackCanvas);
       }
     };
 
-    const sendFrame = (mediaTime: number) => {
+    const sendFrame = (mediaTime: number, capturedFrame?: VideoFrame) => {
       if (
         (uploadedVideoUrl && autoReturnToCameraRef.current) ||
-        !isWorkerReady ||
+        !readyRef.current ||
         choosingRegion || reviewingFlight ||
         calibrating ||
         discipline !== 'pitching' ||
+        (!uploadedVideoUrl && verifyingLiveAnchors.size > 0) ||
         isBusyRef.current ||
         video.readyState < 2 ||
         video.paused ||
@@ -563,7 +966,8 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
       const offset = timestampOffset;
       const timestampMs = mediaTimeMs + offset;
       lastSentTimestampMs = timestampMs;
-      captureBitmap().then((bitmap) => {
+      const ownedFrame = capturedFrame?.clone();
+      captureBitmap(ownedFrame ?? video).finally(() => ownedFrame?.close()).then((bitmap) => {
         if (stopped || offset !== timestampOffset) {
           bitmap.close();
           isBusyRef.current = false;
@@ -596,22 +1000,78 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
           bitmap.close();
           throw error;
         }
-        // 獨立骨架 Worker（即時鏡頭模式啟用；匯入影片在 1.0x 播完後的精準視窗掃描再零掉幀執行，避免搶 CPU）
-        if (onPoseFrame && !region && !uploadedVideoUrl) {
-          void createImageBitmap(video)
-            .then((poseBmp) => {
-              if (stopped || offset !== timestampOffset) {
-                poseBmp.close();
-                return;
-              }
-              onPoseFrame(poseBmp, timestampMs, w, h);
-            })
-            .catch(() => {});
-        }
       }).catch(() => {
         isBusyRef.current = false;
         if (!stopped) setCaptureMessage('無法擷取影片畫面。');
       });
+    };
+
+    const stopTrackFrames = () => {
+      const reader = cameraReader;
+      cameraReader = null;
+      if (reader) void reader.cancel().catch(() => {});
+      cameraBranch?.stop();
+      cameraBranch = null;
+    };
+
+    const startTrackFrames = (mediaTime: number): boolean => {
+      if (cameraReader) return true;
+      if (uploadedVideoUrl || trackFramesUnavailable) return false;
+      const liveTrack = liveStreamRef.current?.getVideoTracks()[0];
+      const Processor = (globalThis as typeof globalThis & {
+        MediaStreamTrackProcessor?: new (options: {
+          track: MediaStreamTrack; maxBufferSize: number;
+        }) => { readable: ReadableStream<VideoFrame> };
+      }).MediaStreamTrackProcessor;
+      if (!liveTrack || !Processor) return false;
+
+      let reader: ReadableStreamDefaultReader<VideoFrame>;
+      try {
+        cameraBranch = liveTrack.clone();
+        reader = new Processor({ track: cameraBranch, maxBufferSize: 8 }).readable.getReader();
+        cameraReader = reader;
+      } catch {
+        trackFramesUnavailable = true;
+        stopTrackFrames();
+        return false;
+      }
+      let firstCaptureUs: number | undefined;
+      void (async () => {
+        try {
+          while (!stopped && cameraReader === reader) {
+            const { done, value: frame } = await reader.read();
+            if (done) break;
+            try {
+              if (stopped || cameraReader !== reader) break;
+              if (frame.displayWidth !== video.videoWidth || frame.displayHeight !== video.videoHeight) {
+                throw new Error('Camera frame orientation differs from preview');
+              }
+              firstCaptureUs ??= frame.timestamp;
+              const capturedTime = mediaTime + (frame.timestamp - firstCaptureUs) / 1_000_000;
+              captureLiveMotion(capturedTime, frame);
+              sendFrame(capturedTime, frame);
+            } finally {
+              frame.close();
+            }
+          }
+        } catch {
+          // Continue through the preview on browsers or camera drivers with an unusable track reader.
+        } finally {
+          if (cameraReader === reader) {
+            trackFramesUnavailable = true;
+            stopTrackFrames();
+            if (!stopped) resetSource();
+          }
+        }
+      })();
+      return true;
+    };
+
+    const processPreviewFrame = (mediaTime: number) => {
+      sampleActivity(mediaTime);
+      if (startTrackFrames(mediaTime)) return;
+      captureLiveMotion(mediaTime);
+      sendFrame(mediaTime);
     };
 
     if (typeof video.requestVideoFrameCallback === 'function') {
@@ -619,8 +1079,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
         if (stopped) return;
         if (meta.mediaTime !== lastMediaTime) {
           lastMediaTime = meta.mediaTime;
-          sampleActivity(meta.mediaTime);
-          sendFrame(meta.mediaTime);
+          processPreviewFrame(meta.mediaTime);
         }
         rvfcId = video.requestVideoFrameCallback!(onVideoFrame);
       };
@@ -630,8 +1089,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
         if (stopped) return;
         if (video.currentTime !== lastMediaTime) {
           lastMediaTime = video.currentTime;
-          sampleActivity(lastMediaTime);
-          sendFrame(lastMediaTime);
+          processPreviewFrame(lastMediaTime);
         }
         rafId = requestAnimationFrame(onRaf);
       };
@@ -640,6 +1098,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
 
     return () => {
       stopped = true;
+      stopTrackFrames();
       sentTimestamps.clear();
       video.removeEventListener('seeking', resetSource);
       if (rvfcId !== null && video.cancelVideoFrameCallback) {
@@ -649,7 +1108,8 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
         cancelAnimationFrame(rafId);
       }
     };
-  }, [region, choosingRegion, calibrating, cameraAngle, discipline, isWorkerReady, isBusyRef, onFrame, resetTrack, reviewingFlight, uploadedVideoUrl]);
+  }, [region, choosingRegion, calibrating, cameraAngle, cameraFps, discipline, isBusyRef, onFrame, onPoseFrame, canSamplePose, poseGate, resetTrack, reviewingFlight, uploadedVideoUrl, manualCheckpoints, calibratedFlightDistance,
+    distanceMeters, selectedPitchType, finalizeAndSaveLiveClip, onNewMeasuredPitch, onLiveClip, onScanPoseFrame, scanLiveMotion]);
 
   // 上傳影片預設流暢播放即時畫出軌跡＋馬上出速；僅背景 5 秒自動錄影才走離線逐幀 seek
   const [scanRunId, setScanRunId] = useState(0);
@@ -732,7 +1192,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
           bitmap = await createImageBitmap(canvas);
         }
 
-        const rawDet = await onScanFrame(bitmap, tsMs, video.videoWidth, video.videoHeight);
+        const [rawDet] = await onScanFrame(bitmap, tsMs, video.videoWidth, video.videoHeight);
         if (cancelled) return;
         const det =
           rawDet && isFlightCorridorBall(rawDet, video.videoWidth, video.videoHeight, Boolean(region))
@@ -899,27 +1359,24 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     const video = videoRef.current;
     if (!video || !video.videoWidth || !video.videoHeight) return;
 
-    // 1. 更新 90 幀滾動靜態背景抑制器（14px 格點），同一固定位置反覆亮 >= 5 次一律判為燈光／招牌
-    const binWin = staticBinWindowRef.current;
-    const binMap = staticBinCountsRef.current;
-    const seenBins = new Set<number>();
+    const fullFrame = region ? rawCands.map((sample) => {
+      const width = region.width * video.videoWidth;
+      const height = region.height * video.videoHeight;
+      const sx = width / Math.max(1, Math.round(width));
+      const sy = height / Math.max(1, Math.round(height));
+      return { ...sample, x: region.x * video.videoWidth + sample.x * sx,
+        y: region.y * video.videoHeight + sample.y * sy, width: sample.width * sx, height: sample.height * sy };
+    }) : rawCands;
+    const corridorCandidates = fullFrame.filter((candidate) =>
+      isFlightCorridorBall(candidate, video.videoWidth, video.videoHeight, Boolean(region)));
+    const previousFrames = recentBallFramesRef.current;
+    previousFrames.push(corridorCandidates);
+    if (previousFrames.length > 90) previousFrames.shift();
+    const staticBins = persistentBackgroundBins(previousFrames);
     const dynamicCands: BallDetection[] = [];
-    for (const c of rawCands) {
-      if (!isFlightCorridorBall(c, video.videoWidth, video.videoHeight, Boolean(region))) continue;
-      const binKey = (Math.floor(c.x / 14) << 16) | (Math.floor(c.y / 14) & 0xffff);
-      const prevCount = binMap.get(binKey) ?? 0;
-      if (!seenBins.has(binKey)) {
-        seenBins.add(binKey);
-        binMap.set(binKey, prevCount + 1);
-        binWin.push(binKey);
-        if (binWin.length > 90) {
-          const oldest = binWin.shift()!;
-          const cnt = (binMap.get(oldest) ?? 1) - 1;
-          if (cnt <= 0) binMap.delete(oldest);
-          else binMap.set(oldest, cnt);
-        }
-      }
-      if (prevCount >= 5) continue;
+    for (const c of corridorCandidates) {
+      const bin = (Math.floor(c.x / 14) << 16) | (Math.floor(c.y / 14) & 0xffff);
+      if (staticBins.has(bin)) continue;
       // 2. 前景投手球褲骨架屏蔽（球褲／膝蓋／白鞋反光絕不啟動假軌跡）
       const detSize = Math.max(c.width, c.height);
       if (
@@ -937,6 +1394,13 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
         continue;
       }
       dynamicCands.push(c);
+    }
+    if (!uploadedVideoUrl) {
+      const evidence = liveBallEvidenceRef.current
+        .filter((frame) => primaryTs - frame[0].timestampMs <= 2600);
+      const trusted = dynamicCands.filter((sample) => sample.confidence >= 0.48);
+      if (trusted.length) evidence.push(trusted);
+      liveBallEvidenceRef.current = evidence;
     }
     if (dynamicCands.length === 0) return;
 
@@ -1005,17 +1469,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     }
 
     const activeTrack = activeTrackRef.current;
-    if (region) {
-      const width = region.width * video.videoWidth;
-      const height = region.height * video.videoHeight;
-      const sx = width / Math.max(1, Math.round(width));
-      const sy = height / Math.max(1, Math.round(height));
-      if (chosenBall.x < 0 || chosenBall.x * sx > width || chosenBall.y < 0 || chosenBall.y * sy > height) return;
-      activeTrack.push({ ...chosenBall, x: region.x * video.videoWidth + chosenBall.x * sx,
-        y: region.y * video.videoHeight + chosenBall.y * sy, width: chosenBall.width * sx, height: chosenBall.height * sy });
-    } else {
-      activeTrack.push(chosenBall);
-    }
+    activeTrack.push(chosenBall);
     if (uploadedVideoUrl) {
       detectedInFileRef.current += 1;
       const offset = timestampOffsetRef.current ?? 0;
@@ -1027,6 +1481,8 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
       setLiveTrackDots([...activeTrack]);
     }
     if (manualCheckpoints) {
+      // Fixed-camera measurements are finalized from the buffered camera frames.
+      if (!uploadedVideoUrl) return;
       const sample = activeTrack[activeTrack.length - 1];
       const samples = endpointSamplesRef.current.filter(
         previous => sample.timestampMs - previous.timestampMs <= 1600,
@@ -1034,11 +1490,11 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
       samples.push(sample);
       endpointSamplesRef.current = samples;
       const result = measureCheckpointFlight(
-        samples, manualCheckpoints, video.videoWidth, video.videoHeight, distanceMeters,
+        samples, manualCheckpoints, video.videoWidth, video.videoHeight, calibratedFlightDistance,
       );
       if (result) {
         if (uploadedVideoUrl) measuredInFileRef.current += 1;
-        setCaptureMessage(`平均球速約 ${result.averageKmh.toFixed(1)} km/h（依影格估計 ${result.minKmh.toFixed(1)}–${result.maxKmh.toFixed(1)} km/h，距離 ${distanceMeters} 公尺）`);
+        setCaptureMessage(`平均球速約 ${result.averageKmh.toFixed(1)} km/h（依影格估計 ${result.minKmh.toFixed(1)}–${result.maxKmh.toFixed(1)} km/h，距離 ${calibratedFlightDistance.toFixed(2)} 公尺）`);
         resetTrack();
       }
       return;
@@ -1046,7 +1502,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     // 上傳影片統一交由播完後的零掉幀決定性分析結算，避免 1.0x 即時播放因 CPU 掉幀導致每次測速漂移
     if (uploadedVideoUrl) return;
     const record = computeRealPitchFromDetections({
-      detections: poseGate ? poseGate.filter(activeTrack) : activeTrack,
+      detections: poseGate && cameraAngle === 'behind_pitcher' ? poseGate.filter(activeTrack) : activeTrack,
       videoWidth: video.videoWidth,
       videoHeight: video.videoHeight,
       cameraAngle,
@@ -1059,33 +1515,15 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     });
 
     if (record) {
-      if (uploadedVideoUrl) {
-        measuredInFileRef.current += 1;
-        const offset = timestampOffsetRef.current ?? 0;
-        const lastTs = activeTrack[activeTrack.length - 1]?.timestampMs;
-        if (lastTs !== undefined) lastMeasuredCatchSecRef.current = Math.max(0, (lastTs - offset) / 1000);
-      }
-      const snap = captureVideoSnapshot();
-      setDismissedPitchId(null);
-      setCaptureMessage('');
+      provisionalLiveReleaseRef.current = record.measurement?.releaseTimestampMs;
       resetTrack();
-      setProgress(0.06);
-      setIsAnimatingRibbon(true);
-      void finalizeAndSaveLiveClip().then((clip) => {
-        onNewMeasuredPitch({
-          ...record,
-          snapshotUrl: snap,
-          videoUrl: clip.videoUrl ?? record.videoUrl,
-          videoClipId: clip.videoClipId ?? record.videoClipId,
-        });
-      });
       return;
     }
 
     if (flushTimerRef.current !== null) window.clearTimeout(flushTimerRef.current);
     flushTimerRef.current = window.setTimeout(() => {
       const rawBuffered = [...activeTrackRef.current];
-      const buffered = poseGate ? poseGate.filter(rawBuffered) : rawBuffered;
+      const buffered = poseGate && cameraAngle === 'behind_pitcher' ? poseGate.filter(rawBuffered) : rawBuffered;
       if (buffered.length >= 4 && video.videoWidth > 0 && video.videoHeight > 0) {
         const autoRec =
           computeRealPitchFromDetections({
@@ -1101,26 +1539,8 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
             isFinalized: true,
           });
         if (autoRec) {
-          if (uploadedVideoUrl) {
-            measuredInFileRef.current += 1;
-            const offset = timestampOffsetRef.current ?? 0;
-            const lastTs = buffered[buffered.length - 1]?.timestampMs;
-            if (lastTs !== undefined) lastMeasuredCatchSecRef.current = Math.max(0, (lastTs - offset) / 1000);
-          }
-          const snap = captureVideoSnapshot();
-          setDismissedPitchId(null);
-          setCaptureMessage('');
+          provisionalLiveReleaseRef.current = autoRec.measurement?.releaseTimestampMs;
           resetTrack();
-          setProgress(0.06);
-          setIsAnimatingRibbon(true);
-          void finalizeAndSaveLiveClip().then((clip) => {
-            onNewMeasuredPitch({
-              ...autoRec,
-              snapshotUrl: snap,
-              videoUrl: clip.videoUrl ?? autoRec.videoUrl,
-              videoClipId: clip.videoClipId ?? autoRec.videoClipId,
-            });
-          });
           return;
         }
       }
@@ -1131,13 +1551,11 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     }, uploadedVideoUrl ? 260 : 200);
   }, [
     cameraAngle,
-    captureVideoSnapshot,
-    finalizeAndSaveLiveClip,
     manualCheckpoints,
+    calibratedFlightDistance,
     discipline,
     distanceMeters,
     latestBall, latestCandidates, poseGate, region,
-    onNewMeasuredPitch,
     resetTrack,
     selectedPitchType,
     uploadedVideoUrl,
@@ -1199,6 +1617,8 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
     e.currentTarget.value = '';
+    setUploadedPitches([]);
+    setUploadedPitchIndex(0);
     const video = videoRef.current;
     if (video?.srcObject instanceof MediaStream) {
       video.srcObject.getTracks().forEach((track) => track.stop());
@@ -1225,6 +1645,8 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
   const restartAnalysis = () => {
     const video = videoRef.current;
     if (!video || !isWorkerReady) return;
+    setUploadedPitches([]);
+    setUploadedPitchIndex(0);
     setDismissedPitchId(currentPitch?.id ?? null);
     resetTrack();
     setFileEnded(false);
@@ -1381,6 +1803,15 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
                   <dd className="mt-1 text-sm font-bold tabular-nums">{distanceMeters} 公尺</dd>
                 </div>
               </dl>
+              <div role="group" aria-label="投球距離快選" className="mb-5 grid grid-cols-3 gap-1.5">
+                {PITCH_DISTANCE_PRESETS.map(({ label, meters, display }) => (
+                  <button key={meters} type="button" aria-pressed={distanceMeters === meters}
+                    onClick={() => onDistanceChange(meters)}
+                    className="min-h-11 rounded-lg border border-white/15 px-1 py-2 text-xs font-bold aria-pressed:border-[#c6fc78] aria-pressed:bg-[#c6fc78] aria-pressed:text-[#132013]">
+                    {label} {display}m
+                  </button>
+                ))}
+              </div>
               <div className="grid gap-3">
                 <button type="button" onClick={() => { setCameraRequested(true); setCaptureMessage('正在開啟相機…'); }}
                   className="min-h-12 rounded-xl bg-[#c6fc78] px-5 py-3 text-left font-bold text-[#132013] transition hover:bg-[#dbffa4] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[#c6fc78]">
@@ -1414,7 +1845,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
           setFileEnded(true);
 
           // 0) 若片尾最後一球仍在 YOLO 緩衝中（短片結尾未滿 260ms），先同步結算 YOLO 軌跡
-          if (measuredInFileRef.current === 0 && activeTrackRef.current.length >= 4 && video.videoWidth > 0 && video.videoHeight > 0) {
+          if (autoReturnToCameraRef.current && measuredInFileRef.current === 0 && activeTrackRef.current.length >= 4 && video.videoWidth > 0 && video.videoHeight > 0) {
             if (flushTimerRef.current !== null) {
               window.clearTimeout(flushTimerRef.current);
               flushTimerRef.current = null;
@@ -1454,12 +1885,13 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
               video.duration,
               yoloSeedTimesRef.current,
             );
-            if (windows.length > 0) {
+            if (video.duration > 0.4) {
               const myToken = ++smartScanTokenRef.current;
               setCaptureMessage('AI 精準鎖定球路中…');
               void analyzeUploadedPitchWindows({
                 videoUrl: uploadedVideoUrl,
                 durationSec: video.duration,
+                collectAll: video.duration > 12 || cameraAngle === 'behind_catcher',
                 windows,
                 yoloSeedTimesSec: [...yoloSeedTimesRef.current],
                 cameraAngle,
@@ -1474,8 +1906,27 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
                 onProgress: (msg) => {
                   if (smartScanTokenRef.current === myToken) setCaptureMessage(msg);
                 },
-              }).then((result) => {
+              }).then((results) => {
                 if (smartScanTokenRef.current !== myToken) return;
+                const result = results[0];
+                if (results.length > 1) {
+                  measuredInFileRef.current += results.length;
+                  const timestamp = new Date().toISOString();
+                  setUploadedPitches(results.map(({ record, catchSec }, index) => ({
+                    pitch: { ...record, id: onNewMeasuredPitch(record), pitchNumber: index + 1, timestamp },
+                    catchSec,
+                  })));
+                  setUploadedPitchIndex(0);
+                  setDismissedPitchId(null);
+                  setProgress(1);
+                  setCaptureMessage('');
+                  resetTrack();
+                  if (result && Math.abs(video.currentTime - result.catchSec) > 0.003) {
+                    suppressSeekResetRef.current = true;
+                    video.currentTime = result.catchSec;
+                  }
+                  return;
+                }
                 if (result) {
                   measuredInFileRef.current += 1;
                   const catchSec = Math.max(0, Math.min(video.duration || Infinity, result.catchSec));
@@ -1651,10 +2102,15 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
             匯入影片
           </button>
 
-          {currentPitch && (
+          {displayPitch && (
             <button
               type="button"
-              onClick={() => onDeletePitch(currentPitch.id)}
+              onClick={() => {
+                onDeletePitch(displayPitch.id);
+                setUploadedPitches((pitches) => pitches.filter(({ pitch }) => pitch.id !== displayPitch.id));
+                setUploadedPitchIndex(0);
+                setDismissedPitchId(displayPitch.id);
+              }}
               className="flex h-8 w-8 items-center justify-center rounded-full bg-black/30 hover:bg-rose-600/80 transition"
               aria-label="刪除"
             >
@@ -1669,11 +2125,14 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
           {workerError || captureMessage || (discipline === 'hitting'
             ? '目前支援投球測速。請在設定中切換為投球。'
             : calibration
-              ? calibration.release ? '點選球到達捕手手套的位置' : '點選投手放球的位置'
+              ? calibration.release ? '點選球通過本壘前緣或抵達球網的位置' : '點選投手放球的位置'
               : manualCheckpoints
-                ? '使用你設定的出手及接球位置，依設定距離估算平均球速。'
+                ? '依出手點與本壘或球網間的球路，估算平均球速。'
                 : '自動辨識出手和接球。請固定鏡頭，讓投手、球路與捕手都入鏡。')}
         </p>
+        {cameraRequested && !uploadedVideoUrl && !hasLiveCamera && captureMessage.startsWith('無法') && (
+          <button type="button" className="mt-2 rounded-lg bg-white/15 px-3 py-2" onClick={() => setCameraRequested(false)}>返回重試</button>
+        )}
         {(uploadedVideoUrl || hasLiveCamera) && !calibrating && discipline === 'pitching' && <>
           <button type="button" className="mt-2 rounded-lg border border-white/20 px-3 py-2 font-semibold text-white hover:bg-white/10"
             onClick={() => {
@@ -1713,13 +2172,22 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
         )}
         {calibrating && uploadedVideoUrl && Number.isFinite(videoRef.current?.duration) && (
           <label className="block">
-            拖曳到出手或接球畫面（{calibrationTime.toFixed(2)} 秒）
+            拖曳到出手或球通過標記點的畫面（{calibrationTime.toFixed(2)} 秒）
             <input className="block w-full" type="range" min={0} max={videoRef.current?.duration}
               step={0.001} value={calibrationTime} onChange={event => {
                 const time = Number(event.currentTarget.value);
                 if (videoRef.current) videoRef.current.currentTime = time;
                 setCalibrationTime(time);
               }} />
+          </label>
+        )}
+        {manualCheckpoints && !calibrating && (
+          <label className="mt-2 flex items-center justify-center gap-2">
+            球飛行距離（公尺）
+            <input className="w-20 rounded border border-white/25 bg-black/40 px-2 py-1 text-white"
+              type="number" min={0.01} step={0.01} value={calibratedDistanceInput}
+              placeholder={calibratedFlightDistance.toFixed(2)}
+              onChange={(event) => setCalibratedDistanceInput(event.target.value)} />
           </label>
         )}
         {manualCheckpoints && !calibrating && (
@@ -1745,6 +2213,17 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
           >
             改回自動辨識
           </button>
+        )}
+        {uploadedVideoUrl && uploadedPitches.length > 1 && (
+          <label className="mt-2 flex items-center justify-center gap-2">
+            投球列表
+            <select className="rounded-lg bg-slate-900 px-2 py-1 text-white" value={uploadedPitchIndex}
+              onChange={(event) => selectUploadedPitch(Number(event.currentTarget.value))}>
+              {uploadedPitches.map(({ pitch, catchSec }, index) => (
+                <option key={pitch.id} value={index}>{index + 1} · {catchSec.toFixed(1)} 秒 · {pitch.speedKmh} km/h</option>
+              ))}
+            </select>
+          </label>
         )}
         {uploadedVideoUrl && !calibrating && !choosingRegion && (
           <button type="button" className="mt-1 rounded px-2 py-1 font-semibold text-sky-200 underline"
@@ -1959,6 +2438,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
 
         <button
           type="button"
+          hidden={Boolean(manualCheckpoints && !uploadedVideoUrl)}
           onClick={() => setShowStatsCard((v) => !v)}
           title="底部數據卡展開/收合"
           className={`flex h-11 w-11 items-center justify-center rounded-full drop-shadow-[0_2px_6px_rgba(0,0,0,0.8)] hover:scale-105 active:scale-95 transition ${
@@ -1975,7 +2455,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
 
       {/* 底部深色半透明 2x4 八大數據面板 + 時間軸滑桿 */}
       <div className="relative z-20 mt-auto px-3.5 pb-3.5 space-y-2.5">
-        {showStatsCard && (
+        {showStatsCard && (!manualCheckpoints || uploadedVideoUrl) && (
           <div className="rounded-2xl bg-[#18110e]/88 backdrop-blur-md px-4 py-3 text-white shadow-2xl border border-white/10">
             {/* 頂部：初速 km/h + 球種下拉選單 */}
             <div className="flex items-center justify-between gap-2">
@@ -1997,7 +2477,11 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
                   onChange={(e) => {
                     setSelectedPitchType(e.target.value);
                     if (displayPitch) {
-                      onChangePitchType(displayPitch.id, e.target.value);
+                      const pitchType = e.target.value;
+                      onChangePitchType(displayPitch.id, pitchType);
+                      setUploadedPitches((pitches) => pitches.map((entry) => entry.pitch.id === displayPitch.id
+                        ? { ...entry, pitch: { ...entry.pitch, pitchType, pitchColor: getPitchTypeColor(pitchType) } }
+                        : entry));
                     }
                   }}
                   style={{

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { extractFlyingBallTrackFromFrames, MotionFrame } from './motionBallTracker';
+import { extractFlyingBallTrackFromFrames, hasApproachingPerspective, MotionFrame } from './motionBallTracker';
 
 function makeFrame(
   w: number,
@@ -69,6 +69,31 @@ describe('extractFlyingBallTrackFromFrames (Hybrid Temporal+Pose Ballistic Track
     expect(dets[dets.length - 1].timestampMs - dets[0].timestampMs).toBeGreaterThanOrEqual(300);
   });
 
+  it('keeps the primary result and exposes a competing arrival for live validation', () => {
+    const width = 300;
+    const height = 520;
+    const xs = [150, 172, 189, 202, 212, 220, 227, 233, 238, 242, 246, 249];
+    const ys = [190, 198, 204, 209, 213, 216, 219, 222, 224, 226, 228, 230];
+    const sizes = [9, 8, 7, 6, 6, 5, 5, 4, 4, 4, 3, 3];
+    const frames = Array.from({ length: 20 }, (_, frame) =>
+      makeFrame(width, height, frame * 33.33, 70, (gray) => {
+        const at = frame - 3;
+        if (at < 0 || at >= xs.length) return;
+        drawRect(gray, width, height, xs[at], ys[at], sizes[at], sizes[at], 235);
+        drawRect(gray, width, height, xs[at] - 45, ys[at] + 90, sizes[at], sizes[at], 225);
+      }),
+    );
+    const primary = extractFlyingBallTrackFromFrames(frames, width, height, width, height);
+    let competingArrivals: number[] = [];
+    const shortlisted = extractFlyingBallTrackFromFrames(
+      frames, width, height, width, height, undefined, undefined, 'behind_pitcher', undefined, 31.25,
+      (tracks) => { competingArrivals = tracks.map((track) => track[track.length - 1].y); },
+    );
+    expect(shortlisted).toEqual(primary);
+    expect(primary.length).toBeGreaterThanOrEqual(8);
+    expect(competingArrivals.some((y) => Math.abs(y - primary[primary.length - 1].y) > 50)).toBe(true);
+  });
+
   it('rejects steep upward windup hand-raise motions and pitcher pants blobs', () => {
     const pw = 300;
     const ph = 520;
@@ -103,6 +128,23 @@ describe('extractFlyingBallTrackFromFrames (Hybrid Temporal+Pose Ballistic Track
 
     const dets = extractFlyingBallTrackFromFrames(frames, pw, ph, 600, 1040, null, null);
     expect(dets).toHaveLength(0);
+  });
+
+  it('retains steep screen-space rise when a ball recedes and shrinks', () => {
+    const width = 300, height = 520;
+    const frames = Array.from({ length: 21 }, (_, frame) => {
+      const step = frame - 2;
+      const hasBall = step >= 0 && step < 16;
+      return makeFrame(width, height, frame * 33.37, 60, hasBall ? (gray) => {
+        const size = Math.max(5, 13 - step * 0.55);
+        drawRect(gray, width, height, 242 + step, 345 - 14 * step + 0.28 * step * step, size, size, 240);
+      } : undefined);
+    });
+    const detections = extractFlyingBallTrackFromFrames(
+      frames, width, height, width, height, null, null, 'behind_pitcher', undefined, 66.7,
+    );
+    expect(detections.length).toBeGreaterThanOrEqual(12);
+    expect(detections.at(-1)!.y).toBeLessThan(detections[0].y - 100);
   });
 
   it('tracks a dead-center optical-axis rainbow parabola with apex gap and shrinking ball', () => {
@@ -162,4 +204,17 @@ describe('extractFlyingBallTrackFromFrames (Hybrid Temporal+Pose Ballistic Track
     expect(flightMs).toBeGreaterThanOrEqual(450);
     expect(flightMs).toBeLessThanOrEqual(600);
   });
+});
+
+it('requires sustained perspective change for a ball coming toward the catcher', () => {
+  const drift = Array.from({ length: 24 }, (_, index) => ({
+    x: 400 + 5 * index, y: 200 + 0.7 * index, timestampMs: index * 33.37,
+    size: index < 3 ? 4 : index === 23 ? 18 : 8,
+  }));
+  expect(hasApproachingPerspective(drift)).toBe(false);
+  const flight = drift.map((point, index) => ({
+    ...point, x: 400 + index * 2 + 0.13 * index ** 2,
+    y: 200 + 0.16 * index ** 2, size: 4 + index * 0.25,
+  }));
+  expect(hasApproachingPerspective(flight)).toBe(true);
 });

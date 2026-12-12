@@ -34,16 +34,111 @@ interface PitchFlightParams {
   checkpoints?: TunnelBoxConfig;
   /** True only after the ball has disappeared into the catcher's mitt (prevents premature mid-flight firing!). */
   isFinalized?: boolean;
+  adjustForSparseDetections?: boolean;
+}
+
+interface PitchFlightMeasurement {
+  track: BallDetection[];
+  flightTimeMs: number;
+  speedKmh: number;
+  detectionCount: number;
+  flightStartMs?: number;
+  flightEndMs?: number;
 }
 
 export const MAX_PITCH_SAMPLE_GAP_MS = 145;
 
+/** Bracket contact when a small incoming ball gives way to a larger glove blob. */
+export function bracketGloveContact(
+  track: BallDetection[], catchMs: number,
+  nearWrist: (point: BallDetection, radius: number) => boolean,
+): BallDetection[] | undefined {
+  const area = (point: BallDetection) => point.width * point.height;
+  for (let i = 7; i + 1 < track.length; i++) {
+    const previous = track[i - 1];
+    const lastBall = track[i];
+    const firstGlove = track[i + 1];
+    const gap = firstGlove.timestampMs - lastBall.timestampMs;
+    if (lastBall.timestampMs < catchMs - 160 || firstGlove.timestampMs > catchMs + 1 ||
+        gap <= 0 || gap > 85 || area(lastBall) > area(previous) * 1.15 ||
+        area(firstGlove) < Math.max(area(lastBall), area(previous)) * 1.6 ||
+        !nearWrist(lastBall, 0.8) || !nearWrist(firstGlove, 0.7)) continue;
+    return [
+      ...track.slice(0, i),
+      { ...lastBall, timestampMs: lastBall.timestampMs + gap / 2 },
+    ];
+  }
+  return undefined;
+}
+
+export function clipAtGloveEntry(
+  track: BallDetection[], catchMs: number, frameTimesMs: readonly number[],
+  nearWrist: (point: BallDetection, radius: number) => boolean,
+): BallDetection[] | undefined {
+  const direction = (a: BallDetection, b: BallDetection, c: BallDetection) => {
+    const x = b.x - a.x, y = b.y - a.y;
+    const dx = c.x - b.x, dy = c.y - b.y;
+    const length = Math.hypot(x, y) * Math.hypot(dx, dy);
+    return length >= 1 ? (x * dx + y * dy) / length : 1;
+  };
+  // A small glove blob can continue the track at the same apparent size as
+  // the ball. Look for the first turn at the wrist after a smooth approach.
+  for (let i = 7; i + 1 < track.length; i++) {
+    const previous = track[i - 1], point = track[i], next = track[i + 1];
+    const end = track[track.length - 1];
+    const gap = next.timestampMs - point.timestampMs;
+    const priorMs = point.timestampMs - previous.timestampMs;
+    if (point.timestampMs < catchMs - 100 || point.timestampMs >= catchMs ||
+        gap <= 0 || gap > 85 || priorMs <= 0 || point.timestampMs - track[i - 2].timestampMs > 105 ||
+        Math.hypot(end.x - point.x, end.y - point.y) > 2.5 * Math.max(point.width, point.height) ||
+        !nearWrist(next, 0.85)) continue;
+    const incomingSpeed = Math.hypot(point.x - previous.x, point.y - previous.y) / priorMs;
+    const nextSpeed = Math.hypot(next.x - point.x, next.y - point.y) / gap;
+    const turned = gap <= 50 && direction(previous, point, next) < 0.80;
+    const slowedAcrossMissingSample = gap >= 1.65 * priorMs && nextSpeed < incomingSpeed * 0.68;
+    if (direction(track[i - 2], previous, point) >= 0.90 && (turned || slowedAcrossMissingSample)) {
+      return track.slice(0, i + 1);
+    }
+  }
+  for (let index = 7; index + 1 < track.length; index++) {
+    const point = track[index];
+    const next = track[index + 1];
+    const gap = next.timestampMs - point.timestampMs;
+    if (point.timestampMs < catchMs - 130 || point.timestampMs >= catchMs || gap <= 0 || gap > 140 ||
+        !nearWrist(point, 0.28) || !nearWrist(next, 0.55)) continue;
+
+    // A small ball can disappear between consecutive captured frames even when the
+    // next tracked blob is the glove much later. Bound the timing by the captured frames.
+    const nextFrame = gap > 65 ? frameTimesMs.find((timestamp) => timestamp > point.timestampMs) : undefined;
+    const bracket = nextFrame === undefined ? 0 : nextFrame - point.timestampMs;
+    if (bracket > 0 && bracket <= 55 && bracket < gap) {
+      return [...track.slice(0, index), { ...point, timestampMs: point.timestampMs + bracket / 2 }];
+    }
+    return track.slice(0, index + 1);
+  }
+  return undefined;
+}
+
+function hasIsolatedEndpointJump(track: BallDetection[], shortSide: number): boolean {
+  if (track.length < 8) return false;
+  const steps = track.slice(1).map((sample, i) => Math.hypot(
+    sample.x - track[i].x, sample.y - track[i].y,
+  ));
+  const largest = Math.max(...steps);
+  if (largest < shortSide * 0.018 ||
+      (steps[0] !== largest && steps[steps.length - 1] !== largest)) return false;
+  const still = steps.filter((step) => step <= Math.max(2, shortSide * 0.004)).length;
+  return still >= steps.length - 2;
+}
+
 /** Infer endpoints from visible held-ball, flight and stopped-ball observations. */
 export function estimateAutomaticPitchFlight({
-  detections, videoWidth, videoHeight, distanceMeters, extensionMeters = 1.75, isFinalized = true,
-}: PitchFlightParams) {
+  detections, videoWidth, videoHeight, distanceMeters, cameraAngle, extensionMeters = 1.75,
+  isFinalized = true, adjustForSparseDetections = true,
+}: PitchFlightParams): PitchFlightMeasurement | null {
   const distance = distanceMeters - extensionMeters;
-  if (!(videoWidth > 0 && videoHeight > 0 && distance > 0 && Number.isFinite(distance))) return null;
+  if (!isFinalized || !(videoWidth > 0 && videoHeight > 0 && distance > 0 && Number.isFinite(distance))) return null;
+  const shortSide = Math.min(videoWidth, videoHeight);
   const points = detections.map((d) => ({ x: d.x / videoWidth, y: d.y / videoHeight }));
   const steps = detections.slice(1).map((d, i) => {
     const dt = d.timestampMs - detections[i].timestampMs;
@@ -71,6 +166,7 @@ export function estimateAutomaticPitchFlight({
       const speedKmh = distance * 3600 / flightTimeMs / 0.955;
       const startSize = Math.max(detections[start].width, detections[start].height);
       const endSize = Math.max(detections[end].width, detections[end].height);
+      if (cameraAngle === 'behind_catcher' && endSize < startSize * 1.12) continue;
       const isDepthPerspectiveArc =
         startSize > endSize * 1.15 || endSize > startSize * 1.15;
 
@@ -163,28 +259,35 @@ export function estimateAutomaticPitchFlight({
             if (d > arcSpan) arcSpan = d;
           }
           // 必須確認球已進手套完全消失結算 (isFinalized)，嚴禁球飛到一半因遠端單幀慢速就提早觸發算出假高速！
-          const hasEndStop = isFinalized && (e < segEnd || sizeRatio >= 1.30);
+          const hasEndStop = isFinalized && (e < segEnd || sizeRatio >= 1.45);
           const isDepthTrack = sizeRatio >= 1.30 && arcSpan >= 0.014;
+          const meanSize = (samples: number[]) => samples.reduce((a, b) => a + b, 0) / samples.length;
+          const isApproachingCatcher = cameraAngle !== 'behind_catcher' || meanSize(lateSzs) >= meanSize(earlySzs) * 1.12;
           const isObliqueTrack = sizeRatio >= 1.15 && span >= 0.14 && e < segEnd;
-          const releasePadMs = s === segStart && steps[s]?.dt > 45 ? 33.37 : 0;
+          const releasePadMs = adjustForSparseDetections && s === segStart && steps[s]?.dt > 45 ? 33.37 : 0;
           const catchPadMs =
-            e === segEnd && steps[e - 1]?.dt > 45 && sizeRatio >= 1.50 ? 33.37 : 0;
+            adjustForSparseDetections && e === segEnd && steps[e - 1]?.dt > 45 && sizeRatio >= 1.50 ? 33.37 : 0;
           // 亞幀進手套端點修正：若最後一步位移明顯小於前一步，扣除球已落入捕手手套的死時間
           let subCatchTrimMs = 0;
           if (e - s >= 3) {
             const dLast = Math.hypot(detections[e].x - detections[e - 1].x, detections[e].y - detections[e - 1].y);
             const dPrev = Math.hypot(detections[e - 1].x - detections[e - 2].x, detections[e - 1].y - detections[e - 2].y);
             const dtLast = detections[e].timestampMs - detections[e - 1].timestampMs;
-            if (dPrev > 1 && dLast < dPrev * 0.85 && dtLast > 0 && dtLast <= 50) {
-              subCatchTrimMs = dtLast * Math.max(0, 1 - dLast / dPrev) * 0.65;
+            const dtPrev = detections[e - 1].timestampMs - detections[e - 2].timestampMs;
+            if (dPrev > 1 && dtPrev > 0 && dtLast > 0 && dtLast <= 50) {
+              const speedRatio = (dLast / dtLast) / (dPrev / dtPrev);
+              if (speedRatio < 0.85) subCatchTrimMs = dtLast * (1 - speedRatio) * 0.65;
             }
           }
-          const flightTimeMs = lastDet.timestampMs - firstDet.timestampMs - releasePadMs - catchPadMs - subCatchTrimMs;
+          const flightStartMs = firstDet.timestampMs + releasePadMs;
+          const flightEndMs = lastDet.timestampMs - catchPadMs - subCatchTrimMs;
+          const flightTimeMs = flightEndMs - flightStartMs;
           const speedKmh = (distance * 3600) / flightTimeMs / 0.955;
           const segTrack = detections.slice(s, e + 1);
           const meanConf = segTrack.reduce((acc, d) => acc + d.confidence, 0) / Math.max(1, segTrack.length);
           if (
-            (isDepthTrack || isObliqueTrack) &&
+            isApproachingCatcher && (isDepthTrack || isObliqueTrack) &&
+            !hasIsolatedEndpointJump(segTrack, shortSide) &&
             hasEndStop &&
             meanConf >= 0.24 &&
             flightTimeMs >= 320 &&
@@ -196,6 +299,8 @@ export function estimateAutomaticPitchFlight({
             return {
               track: segTrack,
               flightTimeMs: Number(flightTimeMs.toFixed(1)),
+              flightStartMs,
+              flightEndMs,
               speedKmh: Number(speedKmh.toFixed(1)),
               detectionCount: segTrack.length,
             };
@@ -263,9 +368,11 @@ export function estimateAutomaticPitchFlight({
       if (
         flightTimeMs >= 320 &&
         flightTimeMs <= 920 &&
+        (cameraAngle !== 'behind_catcher' || endSize >= startSize * 1.12) &&
         sizeRatio >= 1.22 &&
         fSpan >= Math.min(videoWidth, videoHeight) * 0.03 &&
         forwardRatio >= 0.68 &&
+        !hasIsolatedEndpointJump(track, shortSide) &&
         speedKmh >= 45 &&
         speedKmh <= 166
       ) {
@@ -294,7 +401,7 @@ export function estimatePitchFlight({
   distanceMeters,
   extensionMeters = 1.75,
   checkpoints = DEFAULT_TUNNEL_CONFIGS[cameraAngle],
-}: PitchFlightParams) {
+}: PitchFlightParams): PitchFlightMeasurement | null {
   const flightDistanceMeters = distanceMeters - extensionMeters;
   if (
     videoWidth <= 0 ||
@@ -379,6 +486,7 @@ export function estimatePitchFlight({
     return {
       speedKmh: Number(speedKmh.toFixed(1)),
       flightTimeMs,
+      flightEndMs: plateTimestampMs,
       detectionCount: track.length,
       track,
     };
@@ -393,6 +501,7 @@ export const PITCH_COLOR_MAP: Record<string, { name: string; short: string; colo
   curveball: { name: '12-6 曲球 (Curveball)', short: '曲球', color: '#38bdf8' },
   changeup: { name: '圈指變速球 (Changeup)', short: '變速球', color: '#10b981' },
   cutter: { name: '卡特球 (Cutter)', short: '卡特球', color: '#a855f7' },
+  splitter: { name: '指叉球 (Splitter)', short: '指叉球', color: '#818cf8' },
 };
 
 // 標準好球帶物理尺寸：本壘板寬 43.18cm (±21.6cm)，好球帶高度 46cm ~ 106cm (中心 76cm, 半高 30cm)

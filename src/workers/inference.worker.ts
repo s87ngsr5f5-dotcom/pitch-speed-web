@@ -272,6 +272,7 @@ workerScope.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
           msg.origHeight,
           msg.timestampMs,
           frame,
+          msg.offlineScan ? 0.18 : undefined,
         );
         let detection: BallDetection | null = candidates[0] ?? null;
         // 球飛向本壘變小（4–8px）被全畫面漏掉（或預測落點附近無候選）時，自動以預測落點做 2.8x 局部放大補抓

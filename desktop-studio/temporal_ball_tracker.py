@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -133,6 +133,28 @@ def filter_dominant_releases(release_events: Optional[Sequence[Any]], fps: float
     return kept or strong
 
 
+def _has_approaching_perspective(track) -> bool:
+    third = len(track) // 3
+    if third < 2:
+        return False
+    early, middle, late = track[:third], track[third:-third], track[-third:]
+
+    def median_size(part):
+        sizes = sorted(max(node.w, node.h) for _, _, node in part)
+        return sizes[len(sizes) // 2]
+
+    def rate(part):
+        _, start_ms, a = part[0]
+        _, end_ms, b = part[-1]
+        return math.hypot(b.x - a.x, b.y - a.y) / max(1, end_ms - start_ms)
+
+    established = max(median_size(early), median_size(middle))
+    end_size = median_size(late)
+    return end_size >= established * 1.55 or (
+        end_size >= established * 1.1 and rate(late) >= 1.38 * rate(early)
+    )
+
+
 def extract_temporal_ball_tracks(
     frames: List[np.ndarray],
     fps: float,
@@ -140,6 +162,11 @@ def extract_temporal_ball_tracks(
     release_events: Optional[Sequence[Any]] = None,
     allowed_frames: Optional[set[int]] = None,
     target_short_side: int = 540,
+    camera_angle: str = 'behind_pitcher',
+    reception_check: Optional[Callable[[int, float, float], bool]] = None,
+    horizontal_bounds: Optional[Tuple[float, float]] = None,
+    difference_interval_ms: float = 31.25,
+    frame_timestamps_ms: Optional[Sequence[float]] = None,
 ) -> List[List[TemporalDetection]]:
     """
     Extract verified flying-baseball tracks from BGR video frames using
@@ -149,6 +176,9 @@ def extract_temporal_ball_tracks(
     if len(frames) < 7:
         return []
 
+    times_ms = frame_timestamps_ms if frame_timestamps_ms is not None else [
+        i * 1000.0 / fps for i in range(len(frames))
+    ]
     orig_h, orig_w = frames[0].shape[:2]
     # Scale by short side so portrait 590x1280 stays crisp (540x1172) and tiny 4px balls don't vanish!
     scale = min(1.0, target_short_side / max(1.0, float(min(orig_w, orig_h))))
@@ -158,7 +188,7 @@ def extract_temporal_ball_tracks(
     inv_sy = orig_h / float(proc_h)
 
     # Frame stride so temporal difference spans ~33ms regardless of 30/60/120fps
-    stride = max(1, int(round(fps / 32.0)))
+    stride = max(1, round(fps * difference_interval_ms / 1000))
 
     # Build strong release anchors if pose events exist (suppressing weak windup spikes)
     strong_releases: List[Any] = filter_dominant_releases(release_events, fps)
@@ -199,8 +229,9 @@ def extract_temporal_ball_tracks(
     # Vertical search bounds (exclude extreme top status bar & bottom UI/shoes)
     y_min = int(proc_h * 0.06)
     y_max = int(proc_h * 0.80)
-    x_min = int(proc_w * 0.02)
-    x_max = int(proc_w * 0.98)
+    left, right = horizontal_bounds if horizontal_bounds is not None else (0.02, 0.98)
+    x_min = int(proc_w * left)
+    x_max = int(proc_w * right)
 
     # Adaptive blob size limits based on processing resolution (allows motion-blurred fastball right at release)
     dim_scale = min(proc_w, proc_h) / 540.0
@@ -271,14 +302,14 @@ def extract_temporal_ball_tracks(
                         if (cd1 + cd2) > -40:
                             continue
                 # Reject blobs inside pitcher's torso/pants/legs unless right next to throwing wrist
-                if body_box is not None:
+                if camera_angle != "behind_catcher" and body_box is not None:
                     bx0, by0, bx1, by1 = body_box
                     if bx0 <= cx <= bx1 and by0 <= cy <= by1:
                         near_wrist = wrist_xy is not None and math.hypot(cx - wrist_xy[0], cy - wrist_xy[1]) <= torso * 0.45
                         if not near_wrist:
                             continue
                 # Reject blobs sitting directly on pitcher's non-throwing glove hand
-                if glove_xy is not None and torso > 0:
+                if camera_angle != "behind_catcher" and glove_xy is not None and torso > 0:
                     if math.hypot(cx - glove_xy[0], cy - glove_xy[1]) <= torso * 0.28:
                         continue
                 br = float(curr_g[min(proc_h - 1, max(0, int(round(cy)))), min(proc_w - 1, max(0, int(round(cx))))])
@@ -297,7 +328,7 @@ def extract_temporal_ball_tracks(
                         blobs_a2.sort(key=lambda b: b.brightness, reverse=True)
                     blobs.extend(blobs_a2[:rem])
             if blobs:
-                cands_by_frame.append((i, round(i * 1000.0 / fps, 2), blobs))
+                cands_by_frame.append((i, round(times_ms[i], 2), blobs))
 
     if len(cands_by_frame) < 6:
         return []
@@ -311,19 +342,35 @@ def extract_temporal_ball_tracks(
     # Track format: list of (frame_idx, ts_ms, blob)
     scored_tracks: List[Tuple[float, List[Tuple[int, float, TemporalBlob]]]] = []
 
+    release_delay = 0.46 if difference_interval_ms > 50 else 0.25
     for a in range(len(cands_by_frame) - 5):
         f_a, ts_a, blobs_a = cands_by_frame[a]
         # If strong release events exist, prioritize starting near one
         matched_rel = None
         if strong_releases:
             for ev in strong_releases:
-                if ev.window_start_frame - 2 <= f_a <= ev.release_frame + max(8, int(round(fps * 0.25))):
+                if ev.window_start_frame - 2 <= f_a <= ev.release_frame + max(8, round(fps * release_delay)):
                     matched_rel = ev
                     break
             if matched_rel is None:
                 continue
 
+        approaching = camera_angle == "behind_catcher"
+        source_pose = pose_states[f_a].keypoints if approaching and pose_states is not None else None
+        head = source_pose[[0, 3, 4]] if source_pose is not None else None
+        head = head[head[:, 2] >= 0.25, :2] if head is not None else None
+        if head is not None and len(head):
+            head_xy = head.mean(axis=0)
+            _, _, _, torso = _pitcher_exclusion_boxes(pose_states[f_a], proc_w, proc_h, orig_w, orig_h)
+            head_x, head_y = head_xy[0] / inv_sx, head_xy[1] / inv_sy
+        else:
+            torso = 0
+            head_x = head_y = 0
         for b0 in blobs_a:
+            if approaching and max(b0.w, b0.h) > max(5, min(proc_w, proc_h) * 0.024):
+                continue
+            if torso > 0 and math.hypot(b0.x - head_x, b0.y - head_y) <= torso * 0.3:
+                continue
             # Try each valid 2nd-step seed within next 1..2 frames to establish initial velocity vector
             seeds: List[Tuple[int, float, TemporalBlob]] = []
             for b in range(a + 1, min(len(cands_by_frame), a + 4)):
@@ -347,7 +394,7 @@ def extract_temporal_ball_tracks(
                 vx = (b1.x - b0.x) / df0
                 vy = (b1.y - b0.y) / df0
                 prev_speed = math.hypot(vx, vy)
-                speed_ratio = 0.85  # smooth ratio tracker for 1/Z^2 perspective deceleration
+                speed_ratio = 1.08 if approaching else 0.85
 
                 for c in range(seed_entry_idx + 1, len(cands_by_frame)):
                     f_c, ts_c, blobs_c = cands_by_frame[c]
@@ -391,7 +438,7 @@ def extract_temporal_ball_tracks(
                         )
                         # Smooth speed evolution (prevents wild jumps to random background blobs; allow slower apex turn)
                         min_spd_ratio = 0.22 if is_gravity_apex else 0.38
-                        if prev_speed > 2.0 and not (min_spd_ratio * prev_speed <= step_spd <= 1.65 * prev_speed):
+                        if prev_speed > 2.0 and not (min_spd_ratio * prev_speed <= step_spd <= (2.1 if approaching else 1.65) * prev_speed):
                             continue
                         if cos_sim < 0.68 and not is_gravity_apex:
                             continue
@@ -406,7 +453,7 @@ def extract_temporal_ball_tracks(
                         new_vy = (best_cand.y - last_b.y) / df
                         new_spd = math.hypot(new_vx, new_vy)
                         if prev_speed > 1.5:
-                            inst_ratio = max(0.55, min(1.35, new_spd / prev_speed))
+                            inst_ratio = max(0.55, min(1.6 if approaching else 1.35, new_spd / prev_speed))
                             speed_ratio = 0.5 * speed_ratio + 0.5 * inst_ratio
                         vx, vy = new_vx, new_vy
                         prev_speed = new_spd
@@ -500,10 +547,19 @@ def extract_temporal_ball_tracks(
                                 if math.hypot(ex_p - hx, ey_p - hy) <= e_torso * 0.45:
                                     continue
 
-                # Reject steep upward windup hand-raise trajectories (pitches fly forward/downward under gravity)
+                # Perspective can make a receding ball rise in the image toward a distant catcher.
+                early_size = sum(early_szs) / len(early_szs)
+                late_size = sum(late_szs) / len(late_szs)
+                if approaching and (late_size < early_size * 1.12 or not _has_approaching_perspective(track)):
+                    continue
                 upward_rise = track[0][2].y - track[-1][2].y
                 horiz_span = abs(track[-1][2].x - track[0][2].x)
-                if upward_rise > proc_h * 0.04 and upward_rise > horiz_span * 0.45:
+                if difference_interval_ms > 50 and camera_angle == "behind_pitcher":
+                    receding_ball = (len(track) >= 10 and early_size >= late_size * 1.45
+                                     and min(early_szs) > max(late_szs))
+                    if not receding_ball or upward_rise < proc_h * 0.09 or horiz_span > upward_rise * 0.65:
+                        continue
+                elif upward_rise > proc_h * 0.04 and upward_rise > horiz_span * 0.45:
                     continue
 
                 # Check quadratic ballistic parabola smoothness + gravity curvature
@@ -518,6 +574,9 @@ def extract_temporal_ball_tracks(
                 is_monotonic = not any(projs[k] <= projs[k - 1] for k in range(1, len(projs)))
                 is_gravity_rainbow = ay_curv >= 4.0 and mean_err <= 2.4 and size_ratio >= 1.40 and len(track) >= 8
                 if not is_monotonic and not is_gravity_rainbow:
+                    continue
+                end_frame, _, ball = track[-1]
+                if reception_check is not None and not reception_check(end_frame, ball.x * inv_sx, ball.y * inv_sy):
                     continue
 
                 # Score track quality (favor capturing the full release-to-glove span over dropping frame 0)
@@ -542,6 +601,15 @@ def extract_temporal_ball_tracks(
                     elif w_dist > proc_w * 0.55:
                         score -= 45.0  # far from pitcher's throwing hand -> penalize heavily
 
+                if camera_angle == "behind_catcher" and strong_releases:
+                    _, start_ms, start_ball = track[0]
+                    if not any(
+                        -100 <= start_ms - event.release_ms <= 150
+                        and math.hypot(start_ball.x * inv_sx - event.wrist_xy[0],
+                                       start_ball.y * inv_sy - event.wrist_xy[1]) <= min(orig_w, orig_h) * 0.11
+                        for event in strong_releases
+                    ):
+                        continue
                 scored_tracks.append((score, track))
 
     if not scored_tracks:
@@ -574,8 +642,9 @@ def extract_temporal_ball_tracks(
             vx0 = (b_second.x - b_first.x) / df_first
             vy0 = (b_second.y - b_first.y) / df_first
             spd0 = math.hypot(vx0, vy0)
-            pred_px = b_first.x - vx0 * 1.15
-            pred_py = b_first.y - vy0 * 1.15
+            perspective = 0.85 if camera_angle == "behind_catcher" else 1.15
+            pred_px = b_first.x - vx0 * perspective
+            pred_py = b_first.y - vy0 * perspective
             search_r = int(round(max(14.0, min(36.0, spd0 * 0.75 + 10.0))))
             px0 = max(0, int(round(pred_px - search_r)))
             px1 = min(proc_w, int(round(pred_px + search_r + 1)))
@@ -598,9 +667,12 @@ def extract_temporal_ball_tracks(
                 nbh = float(np.ptp(ys_p) + 1)
                 dot_back = (b_first.x - nx) * vx0 + (b_first.y - ny) * vy0
                 step_back = math.hypot(b_first.x - nx, b_first.y - ny)
-                ts_prev = round(f_prev * 1000.0 / fps, 2)
+                ts_prev = round(times_ms[f_prev], 2)
                 new_span_ms = ext_tr[-1][1] - ts_prev
-                size_plausible = max(nbw, nbh) >= max(b_first.w, b_first.h) * 0.70
+                first_size = max(b_first.w, b_first.h)
+                recovered_size = max(nbw, nbh)
+                size_plausible = (recovered_size <= first_size * 1.15 + 1
+                                  if camera_angle == "behind_catcher" else recovered_size >= first_size * 0.70)
                 if (
                     dot_back > 0
                     and step_back >= max(1.5, spd0 * 0.45)
@@ -656,7 +728,7 @@ def extract_temporal_ball_tracks(
                         if dot_fwd > 0 and not_glove_recoil and math.hypot(nx - pred_nx, ny - pred_ny) <= 7.0:
                             ext_tr.append((
                                 f_next,
-                                round(f_next * 1000.0 / fps, 2),
+                                round(times_ms[f_next], 2),
                                 TemporalBlob(nx, ny, nbw, nbh, float(len(xs_p)), float(np.mean(sc_patch[ys_p, xs_p])), b_last.polarity),
                             ))
 

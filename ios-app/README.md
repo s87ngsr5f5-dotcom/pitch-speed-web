@@ -3,7 +3,7 @@
 原生 SwiftUI + AVFoundation + Apple Neural Engine (CoreML) 版本，跳脫瀏覽器 WASM 的 20fps、發熱與無法直存相簿限制：
 
 - **真正 60fps 硬體級追蹤**：後置鏡頭鎖定 `60fps`，CoreML FP16 模型在 iPhone Neural Engine 上單幀推論僅 **~2–4ms**。
-- **像測速槍一樣連續不斷測**：自動開啟防休眠，球進手套自動出速、畫 3D 漸細紅軌跡、顯示 8 項數據卡片＋中文語音即時報速。
+- **像測速槍一樣連續不斷測**：自動開啟防休眠，球進手套自動出速、畫 3D 漸細紅軌跡、顯示 8 項數據卡片。
 - **每球自動存進 iPhone 相簿**：背景使用硬體 H.264 `AVAssetWriter` 每 6 秒無縫換段，每球進手套直接寫入 iPhone「照片」App，完全不中斷相機。
 - **支援從相簿匯入 60/120/240fps 影片**：用 Apple Neural Engine 高速零掉幀掃描。
 
