@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { persistentBackgroundBins, pickPitchScanWindows } from './uploadedVideoAnalyzer';
+import { fallbackFrameTimes, persistentBackgroundBins, pickPitchScanWindows } from './uploadedVideoAnalyzer';
 
 describe('pickPitchScanWindows', () => {
   it('locks onto steady pitching motion burst in a 9.8s video while ignoring idle start and tripod pan end', () => {
@@ -47,5 +47,16 @@ describe('persistentBackgroundBins', () => {
       .map(([point]) => [{ ...point, timestampMs: point.timestampMs + 1200 }]);
     expect(persistentBackgroundBins(later).size).toBe(0);
     expect(persistentBackgroundBins([...earlier, ...later]).size).toBe(1);
+  });
+});
+
+describe('fallbackFrameTimes', () => {
+  it('preserves a skipped observation inside a flight', () => {
+    const times = Array.from({ length: 16 }, (_, i) => Math.round(i * 1000 / 30));
+    times.splice(7, 1);
+    expect(fallbackFrameTimes(times)).toEqual(times);
+  });
+  it('retains ordinary 36 Hz seek jitter correction', () => {
+    expect(fallbackFrameTimes([0, 28, 56, 83, 111, 167])[4]).toBe(133.47);
   });
 });

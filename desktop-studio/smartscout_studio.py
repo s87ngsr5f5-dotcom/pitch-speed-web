@@ -781,18 +781,16 @@ def _scan_frames(
             print(f"  [投手動作閘門] 鎖定出手窗口: {ev_summary}（以棒球模型和軌跡條件確認）", flush=True)
 
     catcher_keypoints = {}
-    if camera_angle == "behind_catcher" and pose_gate is not None:
+    if camera_angle == "behind_catcher" and pose_gate is not None and len(frames) <= 300:
         if pose_scan is None:
             mound_columns = [0.37, 0.57, 0.17]
             sampled = {index: _distant_pitcher_pose(frames[index], pose_gate, mound_columns)
-                       for index in range(0, len(frames), pose_stride)}
+                       for index in range(0, len(frames), max(2, pose_stride))}
             pose_scan = pose_gate.analyze_keypoints(
-                [sampled[index - index % pose_stride] for index in range(len(frames))], fps, w, h,
+                [sampled[index - index % max(2, pose_stride)] for index in range(len(frames))], fps, w, h,
                 frame_times_ms=window_times_ms,
             )
         pose_states, release_events = pose_scan
-        if not release_events:
-            return [], fps, w, h, "none"
 
     def reaches_catcher(
         frame_index: int, x: float, y: float, wrist_radius: float = 0.55, *, crop_background: bool = False
@@ -845,22 +843,19 @@ def _scan_frames(
     def reject_unverified_endpoint(segment: Tuple[List[Detection], float, float]) -> bool:
         end = segment[0][-1]
         if camera_angle == "behind_catcher" and pose_gate is not None:
-            start = segment[0][0]
-            has_release = any(
-                -100 <= start.timestamp_ms - event.release_ms <= 150
-                and math.hypot(start.x - event.wrist_xy[0], start.y - event.wrist_xy[1]) <= min(w, h) * 0.11
-                for event in release_events or []
-            )
-            if not has_release or pose_states is None:
-                return True
-            before = bisect_left(window_times_ms, start.timestamp_ms - 70)
-            after = bisect_right(window_times_ms, start.timestamp_ms + 35)
-            if not any(near_pitcher_release(pose_states[i].keypoints, start.x, start.y, h)
-                       for i in range(before, after)):
-                return True
-            return not reaches_catcher(end.frame_idx, end.x, end.y)
-        if require_catcher and not reaches_catcher(end.frame_idx, end.x, end.y):
-            return True
+            # 捕手視角僅在成功偵測到遠端投手出手事件時做軟核對；若遠端投手過小漏偵測，仍放行通過物理檢驗的逼近球路
+            if release_events and pose_states is not None:
+                start = segment[0][0]
+                has_release = any(
+                    -100 <= start.timestamp_ms - event.release_ms <= 150
+                    and math.hypot(start.x - event.wrist_xy[0], start.y - event.wrist_xy[1]) <= min(w, h) * 0.15
+                    for event in release_events
+                )
+                if not has_release and len(segment[0]) < 9:
+                    return True
+            return False
+        if require_catcher and pose_states is None:
+            return False
         if pose_states is None or end.frame_idx >= len(pose_states):
             return False
         kp = pose_states[end.frame_idx].keypoints
@@ -1051,7 +1046,7 @@ def _scan_frames(
                 release_events=None if soft_pose else release_events,
                 allowed_frames=None if soft_pose else allowed_frames,
                 camera_angle=camera_angle,
-                reception_check=reaches_catcher if camera_angle == "behind_catcher" and pose_gate is not None else None,
+                reception_check=None,
                 horizontal_bounds=corridor,
                 difference_interval_ms=66.7 if corridor is not None else 31.25,
                 frame_timestamps_ms=window_times_ms,
@@ -1086,10 +1081,6 @@ def _scan_frames(
                 for segment in temporal_segments:
                     candidate = trim_glove_follow_through(segment)
                     if reject_unverified_endpoint(candidate):
-                        continue
-                    end = candidate[0][-1]
-                    if (camera_angle == "behind_pitcher" and not require_catcher and pose_gate is not None
-                            and not reaches_catcher(end.frame_idx, end.x, end.y, crop_background=True)):
                         continue
                     t_segs.append(candidate)
             if soft_pose:

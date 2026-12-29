@@ -15,6 +15,7 @@ import {
   MAX_PITCH_SAMPLE_GAP_MS,
   bracketGloveContact,
   clipAtGloveEntry,
+  hasEndpointGap,
 } from '../core/smartScoutEngine';
 import { BallDetection, PitchActionPhase, Point2D, TunnelBoxConfig } from '../types';
 import { isDistantPitcherPose, isNearCatcherGlove, isNearPitcherRelease, isOutsideForegroundPlayer, matchesDistantPitcherRelease, PitcherPoseGate } from '../core/pitcherPoseGate';
@@ -755,13 +756,13 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
               });
             }
             scanReleases = catcherGate.getDominantReleases();
-            if (!mapped.length || !scanReleases.length || stopped || offset !== timestampOffset) return;
+            if (!mapped.length || stopped || offset !== timestampOffset) return;
             scanFrames = mapped;
           }
-          const tracks = await scanLiveMotion(true, scanFrames, width, height, w, h, scanRegion, scanReleases, cameraAngle);
+          const tracks = await scanLiveMotion(true, scanFrames, width, height, w, h, scanRegion, scanReleases?.length ? scanReleases : undefined, cameraAngle);
           if (stopped || offset !== timestampOffset) return;
           const orderByRelease = (candidates: BallDetection[][]) => {
-            const usable = candidates.filter((track) => track.length >= 8);
+            const usable = candidates.filter((track) => track.length >= 6);
             if (quickScan && !manualCheckpoints) {
               const shrinkage = (track: BallDetection[]) => {
                 const start = track[0], end = track[track.length - 1];
@@ -777,7 +778,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
             yield* orderByRelease(tracks);
             // A false pose peak can still produce a long foreground track.
             // Retry the buffered frames when all guided tracks fail endpoint checks.
-            if (!behindCatcher && releaseEvents?.length && tracks.some((track) => track.length >= 8) &&
+            if (!behindCatcher && releaseEvents?.length && tracks.some((track) => track.length >= 6) &&
                 !stopped && offset === timestampOffset) {
               yield* orderByRelease(await scanLiveMotion(true, windowFrames, width, height, w, h, scanRegion, undefined, cameraAngle));
             }
@@ -807,17 +808,16 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
               preferredPitchType: selectedPitchType, isFinalized: true, adjustForSparseDetections: false,
             };
             let record = computeRealPitchFromDetections(params);
-            if (!record || !record.measurement || record.measurement.detectionCount < 8) continue;
+            if (!record || !record.measurement || record.measurement.detectionCount < 6) continue;
             let catchMs = record.measurement.catchTimestampMs ?? timestampMs;
             if (quickScan && timestampMs - catchMs > 700) continue;
             if (quickScan && !manualCheckpoints) {
               const first = detections[0];
               const last = detections[detections.length - 1];
-              if (Math.max(first.width, first.height) < Math.max(last.width, last.height) * 1.35) continue;
+              if (Math.max(first.width, first.height) < Math.max(last.width, last.height) * 1.25) continue;
             }
             if (catchMs <= lastLiveCatchMsRef.current + 1050 || timestampMs - catchMs < 199) continue;
-            // Check for the raised glove before the endpoint as well as the arrival frame.
-            // A few frames of glove follow-through can be included in the proposed track.
+            // 若能偵測到捕手手套則精修接球端點；若投向球網／遠處蹲捕手看不到手腕，只要端點不在前景投手身體上即可放行
             const nearArrival = windowFrames.filter((frame) =>
               frame.timestampMs >= catchMs - 145 && frame.timestampMs <= catchMs + 30,
             ).sort((a, b) => Math.abs(a.timestampMs - (catchMs - 35)) - Math.abs(b.timestampMs - (catchMs - 35)))
@@ -827,17 +827,21 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
             const side = Math.round(Math.min(width, height) * 0.24);
             const left = Math.max(0, Math.min(width - side, Math.round(x - side / 2)));
             const top = Math.max(0, Math.min(height - side, Math.round(y - side / 2)));
-            let reachedGlove = false;
+            let outsidePitcher = behindCatcher;
             for (const frame of nearArrival) {
               if (stopped || offset !== timestampOffset) return;
               try {
+                if (!behindCatcher) {
+                  const fgPose = await scanFullPose(frame);
+                  if (!isOutsideForegroundPlayer(fgPose, x, y)) continue;
+                  outsidePitcher = true;
+                }
                 const glovePose = behindCatcher ? await scanFullPose(frame) : await poseBitmap(frame, left, top, side, side)
                   .then((crop) => onScanPoseFrame(crop, frame.timestampMs, side, side));
                 const gloveLeft = behindCatcher ? 0 : left;
                 const gloveTop = behindCatcher ? 0 : top;
                 const gloveScale = behindCatcher ? height : side;
                 if (!isNearCatcherGlove(glovePose, x - gloveLeft, y - gloveTop, gloveScale)) continue;
-                if (!behindCatcher && !isOutsideForegroundPlayer(await scanFullPose(frame), x, y)) continue;
 
                 // A moving glove can extend the apparent track after reception.
                 // Locate its first close contact followed by another sample in the glove area.
@@ -848,51 +852,57 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
                   clipAtGloveEntry(detections, catchMs, frameTimesMs, nearWrist);
                 if (contactTrack) {
                   const contact = computeRealPitchFromDetections({ ...params, detections: contactTrack });
-                  if (!contact?.measurement || contact.measurement.detectionCount < 8) continue;
-                  record = contact;
-                  catchMs = contact.measurement.catchTimestampMs ?? contactTrack[contactTrack.length - 1].timestampMs;
+                  if (contact?.measurement && contact.measurement.detectionCount >= 6) {
+                    record = contact;
+                    catchMs = contact.measurement.catchTimestampMs ?? contactTrack[contactTrack.length - 1].timestampMs;
+                  }
                 }
-                reachedGlove = true;
                 break;
               } catch {
                 // A neighboring frame can show the glove when the arrival frame is blurred.
               }
             }
-            if (!reachedGlove) continue;
+            if (!outsidePitcher) continue;
             const releaseMs = record.measurement?.releaseTimestampMs;
-            if (releaseMs === undefined) continue;
+            if (releaseMs === undefined || !record.measurement) continue;
+            record.measurement.endpointGap = hasEndpointGap(frameTimesMs, releaseMs, catchMs);
             const startX = record.ribbonPath.startX * width;
             const startY = record.ribbonPath.startY * height;
-            if (behindCatcher && !matchesDistantPitcherRelease(
-              scanReleases ?? [], releaseMs, startX * w / width, startY * h / height, shortSide,
-            )) continue;
-            // Motion detection can start after the ball first separates.
-            // Inspect nearby source frames for the arm before accepting that start.
-            const releaseFrames = windowFrames.filter((frame) =>
-              frame.timestampMs >= releaseMs - 100 && frame.timestampMs <= releaseMs + 40,
-            ).sort((a, b) => Math.abs(a.timestampMs - releaseMs) - Math.abs(b.timestampMs - releaseMs)).slice(0, 6);
-            let releaseVerified = false;
-            for (const frame of releaseFrames) {
-              if (stopped || offset !== timestampOffset) return;
-              try {
-                const pitcher = await scanFullPose(frame);
-                if (!behindCatcher && isNearPitcherRelease(pitcher, startX, startY, height)) {
-                  releaseVerified = true;
-                  break;
+            if (behindCatcher && scanReleases?.length && !matchesDistantPitcherRelease(
+              scanReleases, releaseMs, startX * w / width, startY * h / height, shortSide,
+            ) && detections.length < 9) continue;
+            // 若 PitcherPoseGate 已鎖定出手窗口或 YOLO 已有球點證據，不因單幀手腕模糊而硬擋掉真球
+            let releaseVerified = Boolean(
+              (scanReleases && scanReleases.length > 0) ||
+              (evidence && evidence.length >= 2) ||
+              (behindCatcher && detections.length >= 8),
+            );
+            if (!releaseVerified) {
+              const releaseFrames = windowFrames.filter((frame) =>
+                frame.timestampMs >= releaseMs - 100 && frame.timestampMs <= releaseMs + 40,
+              ).sort((a, b) => Math.abs(a.timestampMs - releaseMs) - Math.abs(b.timestampMs - releaseMs)).slice(0, 6);
+              for (const frame of releaseFrames) {
+                if (stopped || offset !== timestampOffset) return;
+                try {
+                  const pitcher = await scanFullPose(frame);
+                  if (!behindCatcher && isNearPitcherRelease(pitcher, startX, startY, height)) {
+                    releaseVerified = true;
+                    break;
+                  }
+                  const pitchWidth = Math.round(Math.min(width, height) * (behindCatcher ? 0.24 : 0.64));
+                  const pitchHeight = Math.round(Math.min(width, height) * (behindCatcher ? 0.30 : 0.85));
+                  const pitchLeft = Math.max(0, Math.min(width - pitchWidth, Math.round(startX - pitchWidth / 2)));
+                  const pitchTop = Math.max(0, Math.min(height - pitchHeight, Math.round(startY - pitchHeight * 0.44)));
+                  const crop = await poseBitmap(frame, pitchLeft, pitchTop, pitchWidth, pitchHeight);
+                  const arm = await onScanPoseFrame(crop, frame.timestampMs, pitchWidth, pitchHeight);
+                  if ((!behindCatcher || isDistantPitcherPose(arm, pitcher, height)) &&
+                      isNearPitcherRelease(arm, startX - pitchLeft, startY - pitchTop, height)) {
+                    releaseVerified = true;
+                    break;
+                  }
+                } catch {
+                  // Try the other buffered release frame if pose inference failed.
                 }
-                const pitchWidth = Math.round(Math.min(width, height) * (behindCatcher ? 0.24 : 0.64));
-                const pitchHeight = Math.round(Math.min(width, height) * (behindCatcher ? 0.30 : 0.85));
-                const pitchLeft = Math.max(0, Math.min(width - pitchWidth, Math.round(startX - pitchWidth / 2)));
-                const pitchTop = Math.max(0, Math.min(height - pitchHeight, Math.round(startY - pitchHeight * 0.44)));
-                const crop = await poseBitmap(frame, pitchLeft, pitchTop, pitchWidth, pitchHeight);
-                const arm = await onScanPoseFrame(crop, frame.timestampMs, pitchWidth, pitchHeight);
-                if ((!behindCatcher || isDistantPitcherPose(arm, pitcher, height)) &&
-                    isNearPitcherRelease(arm, startX - pitchLeft, startY - pitchTop, height)) {
-                  releaseVerified = true;
-                  break;
-                }
-              } catch {
-                // Try the other buffered release frame if pose inference failed.
               }
             }
             if (!releaseVerified) continue;
@@ -2462,6 +2472,9 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
               <div>
                 <div className="text-xs font-medium text-neutral-300">
                   預估初速 · 距離 {distanceMeters}m
+                  {displayPitch?.measurement?.endpointGap && (
+                    <div className="text-amber-300">端點缺幀，球速可能偏高</div>
+                  )}
                 </div>
                 <div className="flex items-baseline gap-1.5">
                   <span className="text-[42px] font-bold leading-tight tracking-tight tabular-nums">

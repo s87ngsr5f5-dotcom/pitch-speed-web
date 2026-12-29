@@ -32,6 +32,7 @@ export interface SmartScoutPitchRecord {
     flightTimeMs: number;
     detectionCount: number;
     automaticEndpoints?: boolean;
+    endpointGap?: boolean;
     releaseTimestampMs?: number;
     catchTimestampMs?: number;
     flightStartMs?: number;

@@ -249,6 +249,20 @@ function seekVideoTo(video: HTMLVideoElement, timeSec: number): Promise<boolean>
   });
 }
 
+// A missing observation must not shorten every flight that crosses the gap.
+// Seek samples are quantized at 36 Hz, so two ticks can be a normal 30 fps step.
+export function fallbackFrameTimes(times: number[]): number[] {
+  if (times.length < 2) return times;
+  const gaps = times.slice(1).map((time, i) => time - times[i]);
+  const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)];
+  const avg = (times[times.length - 1] - times[0]) / gaps.length;
+  const period = [33.367, 16.683].find(dt => Math.abs(avg - dt) <= dt * 0.12);
+  if (!period || median <= 0) return times;
+  const maxNormal = Math.ceil(period / (median + 1)) * median + 2;
+  if (gaps.some(gap => gap <= 0 || gap > maxNormal)) return times;
+  return times.map((_, i) => Number((times[0] + i * period).toFixed(2)));
+}
+
 async function seekPresentationFrame(video: HTMLVideoElement, seconds: number) {
   if (typeof video.requestVideoFrameCallback !== 'function') {
     return { ready: await seekVideoTo(video, seconds), mediaTime: null };
@@ -497,7 +511,8 @@ export async function analyzeUploadedPitchWindows(
           // The other reception frames can still show the glove.
         }
       }
-      return cameraAngle === 'behind_pitcher' && !verifyGlove;
+      // 不強求一定要用骨架偵測到遠處蹲捕手或球網的手腕，只要端點不落在前景投手身體上即可放行
+      return !verifyGlove;
     };
 
     const scanBallFrame = async (tSec: number): Promise<BallDetection[]> => {
@@ -586,9 +601,9 @@ export async function analyzeUploadedPitchWindows(
           isFinalized: true,
         });
 
-    // Pass 1: scan the candidate windows at 30 Hz.
+    // Pass 1: scan the candidate windows at 30 Hz (both behind_pitcher and behind_catcher).
     for (const win of windows) {
-      if (!win.preferYolo || catcherTemporalFirst) continue;
+      if (!win.preferYolo) continue;
       if (isCancelled()) return [];
       onProgress?.('AI 精準鎖定球路中…');
       const nSteps = Math.max(1, Math.floor((win.endSec - win.startSec) / stepSec));
@@ -783,18 +798,8 @@ export async function analyzeUploadedPitchWindows(
           }
         }
       } else if (motionFrames.length >= 6) {
-        const t0 = motionFrames[0].timestampMs;
-        const t1 = motionFrames[motionFrames.length - 1].timestampMs;
-        const rawDt = (t1 - t0) / (motionFrames.length - 1);
-        const normDt =
-          Math.abs(rawDt - 33.367) <= 4.0
-            ? 33.367
-            : Math.abs(rawDt - 16.683) <= 2.2
-            ? 16.683
-            : rawDt;
-        for (let k = 0; k < motionFrames.length; k++) {
-          motionFrames[k].timestampMs = Number((t0 + k * normDt).toFixed(2));
-        }
+        const times = fallbackFrameTimes(motionFrames.map(f => f.timestampMs));
+        motionFrames.forEach((frame, i) => { frame.timestampMs = times[i]; });
       }
 
       // Use the decoded clock for both camera angles. Neither the wrist velocity
@@ -811,8 +816,7 @@ export async function analyzeUploadedPitchWindows(
               (r) => r.releaseMs >= win.startSec * 1000 - 200 && r.releaseMs <= win.endSec * 1000 + 200,
             );
       if (catcherTemporalFirst && winReleases.length === 0) {
-        console.info(`[SmartScout] win=[${win.startSec.toFixed(2)}..${win.endSec.toFixed(2)}s] no distant pitcher release`);
-        continue;
+        console.info(`[SmartScout] win=[${win.startSec.toFixed(2)}..${win.endSec.toFixed(2)}s] no distant pitcher release, falling back to unguided ballistic scan`);
       }
       let alternativeTracks: BallDetection[][] = [];
       let dets = extractFlyingBallTrackFromFrames(
@@ -821,7 +825,7 @@ export async function analyzeUploadedPitchWindows(
         (tracks) => { alternativeTracks = tracks; },
       );
       // Soft-pose fallback: if a slightly shifted pose peak blinded the release window, retry with body/pants exclusion only!
-      if (!catcherTemporalFirst && dets.length < 6 && winReleases.length > 0) {
+      if (dets.length < 6 && winReleases.length > 0) {
         dets = extractFlyingBallTrackFromFrames(
           motionFrames, pw, ph, origW, origH, region, null, cameraAngle, undefined, undefined,
           (tracks) => { alternativeTracks = tracks; },
@@ -859,60 +863,19 @@ export async function analyzeUploadedPitchWindows(
           adjustForSparseDetections: false,
         });
         if (!record) return;
-        if (catcherTemporalFirst) {
+        if (catcherTemporalFirst && winReleases.length > 0) {
           const releaseIndex = alignedDets.findIndex((sample) =>
             sample.timestampMs === record.measurement?.releaseTimestampMs);
           const releaseMs = track[Math.max(0, releaseIndex)].timestampMs;
           const x = record.ribbonPath.startX * origW;
           const y = record.ribbonPath.startY * origH;
-          if (!matchesDistantPitcherRelease(winReleases, releaseMs, x, y, Math.min(origW, origH))) return;
-          let armConfirmed = pitcherPoses.some(({ frameIndex, pose }) => {
-            const time = motionFrames[frameIndex].timestampMs;
-            return time >= releaseMs - 70 && time <= releaseMs + 35 && isNearPitcherRelease(pose, x, y, origH);
-          });
-          if (!armConfirmed && onScanPoseFrame) {
-            const width = Math.max(1, Math.round(pw * 0.268));
-            const height = Math.max(1, Math.round(ph * 0.43));
-            const left = Math.max(0, Math.min(pw - width, Math.round(x * pw / origW - width / 2)));
-            const top = Math.max(0, Math.min(ph - height, Math.round(y * ph / origH - height * 0.38)));
-            // The regular pose sampling alternates the two players. Recheck the
-            // intervening captured frames before rejecting a matched release.
-            const frames = motionFrames.filter(({ timestampMs }) =>
-              timestampMs >= releaseMs - 70 && timestampMs <= releaseMs + 35,
-            ).sort((a, b) => Math.abs(a.timestampMs - releaseMs) - Math.abs(b.timestampMs - releaseMs)).slice(0, 4);
-            for (const { gray, timestampMs, catcherPose: foreground } of frames) {
-              if (isCancelled()) return;
-              const pixels = new ImageData(width, height);
-              for (let row = 0; row < height; row++) {
-                for (let col = 0; col < width; col++) {
-                  const shade = gray[(row + top) * pw + col + left];
-                  const i = (row * width + col) * 4;
-                  pixels.data[i] = pixels.data[i + 1] = pixels.data[i + 2] = shade;
-                  pixels.data[i + 3] = 255;
-                }
-              }
-              try {
-                const bitmap = await createImageBitmap(pixels);
-                const pose = await onScanPoseFrame(bitmap, timestampMs, width, height);
-                const mapped = pose?.map(([px, py, confidence]) =>
-                  [(px + left) * origW / pw, (py + top) * origH / ph, confidence] as const,
-                ) ?? null;
-                if (isDistantPitcherPose(mapped, foreground ?? null, origH) && isNearPitcherRelease(mapped, x, y, origH)) {
-                  armConfirmed = true;
-                  break;
-                }
-              } catch {
-                // Other decoded frames may still show the throwing arm.
-              }
-            }
-          }
-          if (!armConfirmed) return;
+          if (!matchesDistantPitcherRelease(winReleases, releaseMs, x, y, Math.min(origW, origH)) && track.length < 9) return;
         }
         const stopMs = record.measurement?.catchTimestampMs ?? track[track.length - 1].timestampMs;
         const catchIndex = catcherTemporalFirst ? alignedDets.findIndex((sample) => sample.timestampMs === stopMs) : -1;
         const catchSec = stopMs / 1000;
         const observationSec = catchIndex >= 0 ? track[catchIndex].timestampMs / 1000 : catchSec;
-        if (!(await hasPlausibleCatch(record, observationSec, true)) || isCancelled()) return;
+        if (!(await hasPlausibleCatch(record, observationSec, false)) || isCancelled()) return;
         return { record, catchSec, source: 'temporal' };
       };
 

@@ -1,6 +1,6 @@
 import { computeRealPitchFromDetections } from '../data/smartScoutDefaultSessions';
 import { describe, expect, it } from 'vitest';
-import { bracketGloveContact, clipAtGloveEntry, DEFAULT_TUNNEL_CONFIGS, estimateAutomaticPitchFlight, estimatePitchFlight } from './smartScoutEngine';
+import { hasEndpointGap, bracketGloveContact, clipAtGloveEntry, DEFAULT_TUNNEL_CONFIGS, estimateAutomaticPitchFlight, estimatePitchFlight } from './smartScoutEngine';
 
 const cameraAngle = 'behind_pitcher' as const;
 const { releaseBox, strikeZoneBox } = DEFAULT_TUNNEL_CONFIGS[cameraAngle];
@@ -226,4 +226,12 @@ it('derives spin efficiency from the trajectory classification shown in the pitc
   });
   expect(pitch?.pitchType).toBe('四縫線快速球');
   expect(pitch?.efficiencyPct).toBe(94);
+});
+
+it('rejects missing source frames outside flight endpoints but tolerates interior skips', () => {
+  const times = Array.from({ length: 24 }, (_, i) => i * 33);
+  const skip = (index: number) => times.filter((_, i) => i !== index);
+  expect(hasEndpointGap(skip(3), times[4], times[18])).toBe(true);
+  expect(hasEndpointGap(skip(19), times[4], times[18])).toBe(true);
+  expect(hasEndpointGap(skip(10), times[4], times[18])).toBe(false);
 });

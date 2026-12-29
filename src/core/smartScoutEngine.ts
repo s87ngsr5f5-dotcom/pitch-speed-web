@@ -71,6 +71,17 @@ export function bracketGloveContact(
   return undefined;
 }
 
+export function hasEndpointGap(times: number[], release: number, arrival: number): boolean {
+  if (times.length < 3 || !(arrival > release)) return true;
+  const steps = times.slice(1).map((time, i) => time - times[i]);
+  const cadence = [...steps].sort((a, b) => a - b)[Math.floor(steps.length / 2)];
+  // A long gap immediately before release or after contact can shorten the
+  // observed flight. Interior gaps do not change elapsed media time.
+  return steps.some((step, i) => step <= 0 || (step > cadence * 1.65 &&
+    ((times[i] < release && times[i + 1] >= release - cadence * 0.5) ||
+     (times[i + 1] > arrival && times[i] <= arrival + cadence * 0.5))));
+}
+
 export function clipAtGloveEntry(
   track: BallDetection[], catchMs: number, frameTimesMs: readonly number[],
   nearWrist: (point: BallDetection, radius: number) => boolean,
