@@ -172,8 +172,9 @@ def extract_temporal_ball_tracks(
     horizontal_bounds: Optional[Tuple[float, float]] = None,
     difference_interval_ms: float = 31.25,
     frame_timestamps_ms: Optional[Sequence[float]] = None,
+    relaxed_camera_motion: bool = False,
 ) -> List[List[TemporalDetection]]:
-    # 若預設主步長 (~31ms) 因高速長拖影首尾自消或環境干擾未能檢出，自動以大步長 (~58ms) 重試一次
+    # 若預設主步長 (~31ms) 因高速長拖影首尾自消或環境干擾未能檢出，自動以大步長 (~58ms) 與輕度手持微晃高對比度模式依序重試
     tracks = _extract_temporal_tracks_pass(
         frames=frames,
         fps=fps,
@@ -186,6 +187,7 @@ def extract_temporal_ball_tracks(
         horizontal_bounds=horizontal_bounds,
         difference_interval_ms=difference_interval_ms,
         frame_timestamps_ms=frame_timestamps_ms,
+        relaxed_camera_motion=relaxed_camera_motion,
     )
     if not tracks and horizontal_bounds is None and difference_interval_ms < 50.0:
         tracks = _extract_temporal_tracks_pass(
@@ -200,6 +202,22 @@ def extract_temporal_ball_tracks(
             horizontal_bounds=horizontal_bounds,
             difference_interval_ms=58.0,
             frame_timestamps_ms=frame_timestamps_ms,
+            relaxed_camera_motion=relaxed_camera_motion,
+        )
+    if not tracks and not relaxed_camera_motion and horizontal_bounds is None:
+        tracks = _extract_temporal_tracks_pass(
+            frames=frames,
+            fps=fps,
+            pose_states=pose_states,
+            release_events=release_events,
+            allowed_frames=allowed_frames,
+            target_short_side=target_short_side,
+            camera_angle=camera_angle,
+            reception_check=reception_check,
+            horizontal_bounds=horizontal_bounds,
+            difference_interval_ms=difference_interval_ms,
+            frame_timestamps_ms=frame_timestamps_ms,
+            relaxed_camera_motion=True,
         )
     return tracks
 
@@ -288,6 +306,7 @@ def _extract_temporal_tracks_pass(
     horizontal_bounds: Optional[Tuple[float, float]] = None,
     difference_interval_ms: float = 31.25,
     frame_timestamps_ms: Optional[Sequence[float]] = None,
+    relaxed_camera_motion: bool = False,
 ) -> List[List[TemporalDetection]]:
     if len(frames) < 7:
         return []
@@ -373,12 +392,15 @@ def _extract_temporal_tracks_pass(
         next_g = grays[i + stride]
 
         # 1) Camera-pan / shake rejection (fast strided subsample)
+        #    嚴格模式維持 mad<=4.0 & changed<=0.14；僅在無軌跡回退至輕度手持微晃模式時放寬至 mad<=5.5 & changed<=0.28 並提高差分對比度門檻
         abs_prev = np.abs(curr_g[::4, ::4] - prev_g[::4, ::4])
         abs_next = np.abs(curr_g[::4, ::4] - next_g[::4, ::4])
         mad = float(np.median(abs_prev))
         changed_frac = float(np.mean(abs_prev >= 14))
         changed_frac2 = float(np.mean(abs_next >= 14))
-        if mad > 4.0 or changed_frac > 0.14 or changed_frac2 > 0.14:
+        max_mad = 5.5 if relaxed_camera_motion else 4.0
+        max_changed = 0.28 if relaxed_camera_motion else 0.14
+        if mad > max_mad or changed_frac > max_changed or changed_frac2 > max_changed:
             continue
 
         # 2) 3-frame temporal difference (bright ball OR dark ball against bright sky)
@@ -388,8 +410,12 @@ def _extract_temporal_tracks_pass(
         d1 = sub_c - sub_p
         d2 = sub_c - sub_n
 
-        bright_mask = (sub_c >= 92) & (d1 >= 14) & (d2 >= 14)
-        dark_mask = (sub_p >= 170) & (sub_n >= 170) & (d1 <= -18) & (d2 <= -18)
+        bright_min = 100 if relaxed_camera_motion else 92
+        bright_diff = 18 if relaxed_camera_motion else 14
+        dark_bg = 175 if relaxed_camera_motion else 170
+        dark_diff = -20 if relaxed_camera_motion else -18
+        bright_mask = (sub_c >= bright_min) & (d1 >= bright_diff) & (d2 >= bright_diff)
+        dark_mask = (sub_p >= dark_bg) & (sub_n >= dark_bg) & (d1 <= dark_diff) & (d2 <= dark_diff)
 
         # Pitcher body/pants/glove exclusion (for this frame)
         st = pose_states[i] if (pose_states is not None and i < len(pose_states)) else None

@@ -92,12 +92,17 @@ export class SteadyActivityProfiler {
         let highDiff = 0;
         let changed = 0;
         let activePixels = 0;
+        let borderTotal = 0;
+        let borderChanged = 0;
         const yMin = Math.floor(ph * 0.14);
         const yMax = Math.ceil(ph * 0.78);
+        const bxMargin = Math.max(4, Math.floor(pw * 0.12));
+        const byMargin = Math.max(4, Math.floor(ph * 0.12));
 
         for (let y = 0; y < ph; y += 2) {
           const row = y * pw;
           const inField = y >= yMin && y < yMax;
+          const onBorderY = y < byMargin || y >= ph - byMargin;
           for (let x = 0; x < pw; x += 2) {
             const idx = row + x;
             const d = Math.abs(gray[idx] - this.prevGray[idx]);
@@ -105,10 +110,15 @@ export class SteadyActivityProfiler {
             if (d > 4) highDiff++;
             if (d >= 14) changed++;
             if (inField && d >= 18) activePixels++;
+            if (onBorderY || x < bxMargin || x >= pw - bxMargin) {
+              borderTotal++;
+              if (d >= 14) borderChanged++;
+            }
           }
         }
-        // Reject camera pan/shake frames (e.g. panning to a tripod after pitch)
-        const isSteady = total > 0 && highDiff / total <= 0.5 && changed / total <= 0.14;
+        // 同时核查全局与画面外圈静止度，防止片尾镜头缓慢移走产生假高能量把窗口吸到片尾
+        const borderSteady = borderTotal === 0 || borderChanged / borderTotal <= 0.10;
+        const isSteady = total > 0 && highDiff / total <= 0.5 && changed / total <= 0.14 && borderSteady;
         const energy = isSteady ? activePixels / Math.max(1, total) : 0;
         this.samples.push({ timeSec, energy });
         if (this.samples.length > 600) this.samples.shift();
@@ -132,7 +142,8 @@ export function pickPitchScanWindows(
   yoloSeedTimesSec: number[],
 ): ScanWindow[] {
   if (!Number.isFinite(durationSec) || durationSec <= 0.4) return [];
-  const dur = Math.min(durationSec, 20);
+  // 支持最长 60s 实拍长片，不再硬截断在 20s 导致片中后段投球遗漏
+  const dur = Math.min(durationSec, 60);
   const windows: ScanWindow[] = [];
 
   // 1) If YOLO already saw candidate detections during 1.0x playback, lock onto them first!
@@ -437,6 +448,8 @@ export interface SmartAnalyzeParams {
 
 export interface SmartAnalyzeResult {
   record: Omit<SmartScoutPitchRecord, 'id' | 'pitchNumber' | 'timestamp'>;
+  /** 球体出手时刻（秒），用于在播完后自动聚焦有球段落并同步视频逐帧回放 */
+  releaseSec: number;
   catchSec: number;
   source: 'yolo' | 'temporal';
 }
@@ -507,7 +520,7 @@ export async function analyzeUploadedPitchWindows(
       const pCtx = workCanvas.getContext('2d', { willReadFrequently: true });
       if (pCtx) {
         const probed: ActivitySample[] = [];
-        const durCap = Math.min(durationSec, 30);
+        const durCap = Math.min(durationSec, 60);
         const readSmallGray = (): Uint8Array => {
           pCtx.drawImage(hidden, 0, 0, cpw, cph);
           const rgba = pCtx.getImageData(0, 0, cpw, cph).data;
@@ -519,6 +532,8 @@ export async function analyzeUploadedPitchWindows(
         };
         const yMin = Math.floor(cph * 0.14);
         const yMax = Math.ceil(cph * 0.78);
+        const bxMargin = Math.max(4, Math.floor(cpw * 0.12));
+        const byMargin = Math.max(4, Math.floor(cph * 0.12));
         for (let t = 0.4; t <= durCap - 0.35; t += 0.5) {
           if (isCancelled()) return [];
           try {
@@ -527,9 +542,11 @@ export async function analyzeUploadedPitchWindows(
             if (!(await seekVideoTo(hidden, Math.min(durCap - 0.05, t + 0.036)))) continue;
             const g2 = readSmallGray();
             let total = 0, highDiff = 0, changed = 0, active = 0;
+            let borderTotal = 0, borderChanged = 0;
             for (let y = 0; y < cph; y += 2) {
               const row = y * cpw;
               const inField = y >= yMin && y < yMax;
+              const onBorderY = y < byMargin || y >= cph - byMargin;
               for (let x = 0; x < cpw; x += 2) {
                 const idx = row + x;
                 const d = Math.abs(g2[idx] - g1[idx]);
@@ -537,9 +554,14 @@ export async function analyzeUploadedPitchWindows(
                 if (d > 4) highDiff++;
                 if (d >= 14) changed++;
                 if (inField && d >= 18) active++;
+                if (onBorderY || x < bxMargin || x >= cpw - bxMargin) {
+                  borderTotal++;
+                  if (d >= 14) borderChanged++;
+                }
               }
             }
-            const isSteady = total > 0 && highDiff / total <= 0.5 && changed / total <= 0.14;
+            const borderSteady = borderTotal === 0 || borderChanged / borderTotal <= 0.10;
+            const isSteady = total > 0 && highDiff / total <= 0.5 && changed / total <= 0.14 && borderSteady;
             probed.push({ timeSec: t, energy: isSteady ? active / Math.max(1, total) : 0 });
           } catch {
             // ignore transient frame error
@@ -761,8 +783,12 @@ export async function analyzeUploadedPitchWindows(
       }
       if (record) {
         const catchSec = (record.measurement?.catchTimestampMs ?? track[track.length - 1].timestampMs) / 1000;
+        const releaseSec = Math.max(
+          0,
+          (record.measurement?.releaseTimestampMs ?? track[0].timestampMs) / 1000,
+        );
         if (!(await hasPlausibleCatch(record, catchSec)) || isCancelled()) continue;
-        const candidate = { record, catchSec, source: 'yolo' as const };
+        const candidate = { record, releaseSec: Math.min(releaseSec, catchSec), catchSec, source: 'yolo' as const };
         if (!collectAll) return [candidate];
         remember(candidate);
         yoloWindows.add(win);
@@ -982,11 +1008,13 @@ export async function analyzeUploadedPitchWindows(
           if (!matchesDistantPitcherRelease(winReleases, releaseMs, x, y, Math.min(origW, origH)) && track.length < 9) return;
         }
         const stopMs = record.measurement?.catchTimestampMs ?? track[track.length - 1].timestampMs;
+        const startMs = record.measurement?.releaseTimestampMs ?? track[0].timestampMs;
         const catchIndex = catcherTemporalFirst ? alignedDets.findIndex((sample) => sample.timestampMs === stopMs) : -1;
         const catchSec = stopMs / 1000;
+        const releaseSec = Math.max(0, Math.min(catchSec, startMs / 1000));
         const observationSec = catchIndex >= 0 ? track[catchIndex].timestampMs / 1000 : catchSec;
         if (!(await hasPlausibleCatch(record, observationSec, false)) || isCancelled()) return;
-        return { record, catchSec, source: 'temporal' };
+        return { record, releaseSec, catchSec, source: 'temporal' };
       };
 
       let candidate = await analyzeTemporalTrack(dets);
@@ -998,27 +1026,45 @@ export async function analyzeUploadedPitchWindows(
         }
       }
       if (!candidate && cameraAngle === 'behind_pitcher' && !checkpoints && (region || winReleases.length > 0)) {
-        const corridors = region ? [region] : [0.02, 0.2, 0.38, 0.56, 0.78].map((x) => ({
-          x, width: Math.min(0.22, 0.98 - x), y: 0.08, height: 0.7,
-        }));
-        // A low-arm delivery can pass through the foreground pose box during fingertip release.
-        // The narrow search retains release timing and checks the end against the pitcher pose again.
         const focusedFrames = motionFrames.map((frame) => ({ ...frame, exclusion: null }));
-        for (const corridor of corridors) {
-          if (isCancelled()) return [];
-          let focusedAlternatives: BallDetection[][] = [];
-          const track = extractFlyingBallTrackFromFrames(
-            focusedFrames, pw, ph, origW, origH, corridor, winReleases, cameraAngle, undefined, 66.7,
-            (tracks) => { focusedAlternatives = tracks; },
+        // 弯腰/近景出手时前几帧可能擦过投手躯干遮罩：先在出手窗口内补扫 31.25ms 无遮罩高速通道（救回 act_16 等）
+        if (!region && winReleases.length > 0) {
+          let fastUnmaskedAlts: BallDetection[][] = [];
+          const fastTrack = extractFlyingBallTrackFromFrames(
+            focusedFrames, pw, ph, origW, origH, null, winReleases, cameraAngle, undefined, 31.25,
+            (tracks) => { fastUnmaskedAlts = tracks; },
           );
-          let trial: SmartAnalyzeResult | undefined;
-          for (const proposal of [track, ...focusedAlternatives.slice(0, 3)]) {
+          for (const proposal of [fastTrack, ...fastUnmaskedAlts.slice(0, 3)]) {
             if (isCancelled()) return [];
-            trial = await analyzeTemporalTrack(proposal);
-            if (trial) break;
+            const trial = await analyzeTemporalTrack(proposal);
+            if (trial && (trial.record.measurement?.detectionCount ?? 0) >
+                         (candidate?.record.measurement?.detectionCount ?? 0)) {
+              candidate = trial;
+            }
           }
-          if (trial && (trial.record.measurement?.detectionCount ?? 0) >
-                       (candidate?.record.measurement?.detectionCount ?? 0)) candidate = trial;
+        }
+        if (!candidate) {
+          const corridors = region ? [region] : [0.02, 0.2, 0.38, 0.56, 0.78].map((x) => ({
+            x, width: Math.min(0.22, 0.98 - x), y: 0.08, height: 0.7,
+          }));
+          // A low-arm delivery can pass through the foreground pose box during fingertip release.
+          // The narrow search retains release timing and checks the end against the pitcher pose again.
+          for (const corridor of corridors) {
+            if (isCancelled()) return [];
+            let focusedAlternatives: BallDetection[][] = [];
+            const track = extractFlyingBallTrackFromFrames(
+              focusedFrames, pw, ph, origW, origH, corridor, winReleases, cameraAngle, undefined, 66.7,
+              (tracks) => { focusedAlternatives = tracks; },
+            );
+            let trial: SmartAnalyzeResult | undefined;
+            for (const proposal of [track, ...focusedAlternatives.slice(0, 3)]) {
+              if (isCancelled()) return [];
+              trial = await analyzeTemporalTrack(proposal);
+              if (trial) break;
+            }
+            if (trial && (trial.record.measurement?.detectionCount ?? 0) >
+                         (candidate?.record.measurement?.detectionCount ?? 0)) candidate = trial;
+          }
         }
       }
       if (candidate) {

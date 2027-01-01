@@ -270,6 +270,25 @@ class StudioParityTests(unittest.TestCase):
             frames.append(img)
         self.assertEqual(extract_temporal_ball_tracks(frames, fps=30.0, frame_timestamps_ms=times), [])
 
+    def test_temporal_handheld_fallback_recovers_close_up_pitch(self) -> None:
+        # 底部 20% 模擬近景投手跨步揮動導致全畫面變動率約 20% (>14% 嚴格門檻)，輕度手持兜底應仍可穩定追蹤高反差飛球
+        frames: list[np.ndarray] = []
+        times: list[float] = []
+        for i in range(22):
+            times.append(i * (1000.0 / 30.0))
+            img = np.full((540, 540, 3), 60, dtype=np.uint8)
+            sway_val = 115 if i % 2 == 0 else 65
+            img[int(540 * 0.79) :, :, :] = sway_val
+            k = i - 3
+            if 0 <= k < 14:
+                cx = 140 + k * 14
+                cy = 200 + k * 5
+                sz = max(4, int(round(10 - k * 0.45)))
+                cv2.rectangle(img, (cx - sz // 2, cy - sz // 2), (cx + sz // 2, cy + sz // 2), (235, 235, 235), -1)
+            frames.append(img)
+        tracks = extract_temporal_ball_tracks(frames, fps=30.0, frame_timestamps_ms=times)
+        self.assertTrue(len(tracks) >= 1 and len(tracks[0]) >= 10)
+
 
 if __name__ == "__main__":
     unittest.main()

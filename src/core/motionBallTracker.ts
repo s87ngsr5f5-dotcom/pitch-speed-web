@@ -104,6 +104,7 @@ function isCameraSteady(
   next: Uint8Array,
   procWidth: number,
   procHeight: number,
+  relaxedCameraMotion = false,
 ): boolean {
   const stepX = 4;
   const stepY = 4;
@@ -125,9 +126,11 @@ function isCameraSteady(
     }
   }
   if (total === 0) return false;
-  // MAD > 4 means > 50% of pixels have |diff| > 4
-  if (highDiffCount / total > 0.5) return false;
-  if (changedPrev / total > 0.14 || changedNext / total > 0.14) return false;
+  // 严格模式维持 MAD<=4 (>50%) & changed<=14%；仅当无轨迹回退至轻度手持微晃模式时放宽至 54% / 28% 并配合更高差分对比度
+  const maxHighDiff = relaxedCameraMotion ? 0.54 : 0.5;
+  const maxChanged = relaxedCameraMotion ? 0.28 : 0.14;
+  if (highDiffCount / total > maxHighDiff) return false;
+  if (changedPrev / total > maxChanged || changedNext / total > maxChanged) return false;
   return true;
 }
 
@@ -211,11 +214,36 @@ export function extractFlyingBallTrackFromFrames(
     60,
     false,
     onAlternatives ? (tracks) => fallbackAlts.push(...tracks) : undefined,
+    false,
   );
-  if (onAlternatives && fallbackAlts.length > 0) {
-    onAlternatives(fallbackAlts);
+  if (fallback.length >= 6) {
+    if (onAlternatives && fallbackAlts.length > 0) {
+      onAlternatives(fallbackAlts);
+    }
+    return fallback;
   }
-  return fallback;
+
+  // 轻度手持微晃/近景大人物挥臂高对比度兜底：仅在严格固定机位两轮均未命中时启用，绝不干扰已命中影片
+  const handheldAlts: BallDetection[][] = [];
+  const handheld = runTemporalBallisticPass(
+    frames,
+    procWidth,
+    procHeight,
+    origWidth,
+    origHeight,
+    region,
+    releaseEvents,
+    cameraAngle,
+    liveSamples,
+    differenceIntervalMs,
+    false,
+    onAlternatives ? (tracks) => handheldAlts.push(...tracks) : undefined,
+    true,
+  );
+  if (onAlternatives && (fallbackAlts.length > 0 || handheldAlts.length > 0)) {
+    onAlternatives([...handheldAlts, ...fallbackAlts]);
+  }
+  return handheld.length >= 6 ? handheld : fallback;
 }
 
 /** 合并同帧同极性沿指定轴（或运动方向）断裂的拖影碎片 */
@@ -316,6 +344,7 @@ function runTemporalBallisticPass(
   differenceIntervalMs = 31.25,
   focusedDepthOnly = false,
   onAlternatives?: (tracks: BallDetection[][]) => void,
+  relaxedCameraMotion = false,
 ): BallDetection[] {
   if (frames.length < 7 || procWidth < 32 || procHeight < 32) return [];
 
@@ -407,7 +436,7 @@ function runTemporalBallisticPass(
     const curr = frames[i].gray;
     const next = frames[i + stride].gray;
 
-    if (!isCameraSteady(prev, curr, next, procWidth, procHeight)) continue;
+    if (!isCameraSteady(prev, curr, next, procWidth, procHeight, relaxedCameraMotion)) continue;
     let scanX0 = minX, scanX1 = maxX, scanY0 = minY, scanY1 = maxY;
     if (liveSamples && liveSamples.length >= 2) {
       const first = liveSamples[0], last = liveSamples[liveSamples.length - 1];
@@ -430,6 +459,10 @@ function runTemporalBallisticPass(
     let brightCount = 0;
     let darkCount = 0;
 
+    const brightMin = relaxedCameraMotion ? 100 : 92;
+    const brightDiff = relaxedCameraMotion ? 18 : 14;
+    const darkBg = relaxedCameraMotion ? 175 : 170;
+    const darkDiff = relaxedCameraMotion ? -20 : -18;
     for (let y = scanY0; y < scanY1; y++) {
       const row = y * procWidth;
       for (let x = scanX0; x < scanX1; x++) {
@@ -439,10 +472,10 @@ function runTemporalBallisticPass(
         const n = next[idx];
         const d1 = c - p;
         const d2 = c - n;
-        if (c >= 92 && d1 >= 14 && d2 >= 14) {
+        if (c >= brightMin && d1 >= brightDiff && d2 >= brightDiff) {
           brightMask[idx] = 1;
           changed[brightCount++] = idx;
-        } else if (p >= 170 && n >= 170 && d1 <= -18 && d2 <= -18) {
+        } else if (p >= darkBg && n >= darkBg && d1 <= darkDiff && d2 <= darkDiff) {
           darkMask[idx] = 1;
           changed[totalPixels - ++darkCount] = idx;
         }

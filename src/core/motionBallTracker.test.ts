@@ -286,6 +286,34 @@ describe('extractFlyingBallTrackFromFrames (Hybrid Temporal+Pose Ballistic Track
     const dets = extractFlyingBallTrackFromFrames(frames, pw, ph, pw, ph);
     expect(dets.length).toBeGreaterThanOrEqual(10);
   });
+
+  it('recovers high-contrast ball under mild handheld/close-up motion (~20% frame change) via relaxed fallback', () => {
+    const pw = 400;
+    const ph = 700;
+    const frames: MotionFrame[] = Array.from({ length: 22 }, (_, i) => {
+      const k = i - 3;
+      const inFlight = k >= 0 && k < 14;
+      return makeFrame(pw, ph, i * 33.33, 60, (g) => {
+        // 模拟近景投手下半身大幅挥动（占底部 20% 画面，触发严格模式 >14% 拒绝，但应由轻度微晃兜底救回）
+        const sway = (i % 2 === 0 ? 1 : -1) * 24;
+        for (let y = Math.floor(ph * 0.78); y < ph; y++) {
+          const row = y * pw;
+          for (let x = 0; x < pw; x++) {
+            g[row + x] = Math.max(0, Math.min(255, 90 + sway));
+          }
+        }
+        if (inFlight) {
+          const cx = 140 + k * 11;
+          const cy = 220 + k * 5;
+          const sz = Math.max(4, Math.round(10 - k * 0.45));
+          drawRect(g, pw, ph, cx, cy, sz, sz, 235);
+        }
+      });
+    });
+
+    const dets = extractFlyingBallTrackFromFrames(frames, pw, ph, pw, ph);
+    expect(dets.length).toBeGreaterThanOrEqual(10);
+  });
 });
 
 it('requires sustained perspective change for a ball coming toward the catcher', () => {

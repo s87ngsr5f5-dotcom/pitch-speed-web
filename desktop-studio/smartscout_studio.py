@@ -1129,20 +1129,29 @@ def _scan_frames(
     # Fallback 3: Pose-Gated 3-Frame Temporal-Difference Ballistic Tracker
     # Recovers tiny 3-10px flying baseballs in unseen outdoor stadiums & portrait phone videos.
     if extract_temporal_ball_tracks is not None and frames:
-        search_modes = [(False, None)] if quick_scan else [(False, None), (True, None)]
+        # tuple: (soft_pose, corridor, unmasked_release_fast)
+        search_modes: List[Tuple[bool, Optional[Tuple[float, float]], bool]] = (
+            [(False, None, False)]
+            if quick_scan
+            else [(False, None, False), (True, None, False)]
+        )
         if not quick_scan and camera_angle == "behind_pitcher" and release_events:
-            search_modes.extend((False, (x, min(x + 0.22, 0.98))) for x in (0.02, 0.2, 0.38, 0.56, 0.78))
-        for soft_pose, corridor in search_modes:
+            # 彎腰/近景出手時前幾幀可能擦過投手軀幹遮罩，先在出手窄窗補掃 31.25ms 無遮罩高速通道，再掃低臂 66.7ms 走廊
+            search_modes.append((False, None, True))
+            search_modes.extend((False, (x, min(x + 0.22, 0.98)), False) for x in (0.02, 0.2, 0.38, 0.56, 0.78))
+        for soft_pose, corridor, unmasked_release_fast in search_modes:
             if soft_pose and not release_events:
                 continue
+            use_pose_states = None if (corridor is not None or unmasked_release_fast) else pose_states
+            use_diff_ms = 66.7 if corridor is not None else 31.25
             t_tracks = extract_temporal_ball_tracks(
-                frames, fps, pose_states=pose_states if corridor is None else None,
+                frames, fps, pose_states=use_pose_states,
                 release_events=None if soft_pose else release_events,
                 allowed_frames=None if soft_pose else allowed_frames,
                 camera_angle=camera_angle,
                 reception_check=None,
                 horizontal_bounds=corridor,
-                difference_interval_ms=66.7 if corridor is not None else 31.25,
+                difference_interval_ms=use_diff_ms,
                 frame_timestamps_ms=window_times_ms,
             )
             t_segs: List[Tuple[List[Detection], float, float]] = []
@@ -1178,8 +1187,13 @@ def _scan_frames(
                     if reject_unverified_endpoint(candidate):
                         continue
                     t_segs.append(candidate)
-            if soft_pose:
-                # A relaxed scan can recover a late pose peak but cannot invent extra pitches.
+            if soft_pose and t_segs:
+                # 若所有偵測到的出手峰值皆緊貼片尾（近景收尾誤判）或片段極短 (<= 2.5s)，
+                # 允許保留物理合法且幀數 >= 8 的真實球路，避免收尾假峰值誤殺真實投球。
+                all_releases_near_end = all(
+                    (len(frames) - 1 - ev.release_frame) < fps * 0.65 for ev in release_events
+                )
+                is_short_clip = len(frames) <= fps * 2.5
                 unique = {}
                 for segment in t_segs:
                     start_ms = segment[0][0].timestamp_ms
@@ -1189,7 +1203,13 @@ def _scan_frames(
                         nearest.release_frame not in unique or error_ms < unique[nearest.release_frame][0]
                     ):
                         unique[nearest.release_frame] = (error_ms, segment)
-                t_segs = [unique[frame][1] for frame in sorted(unique)]
+                if unique:
+                    t_segs = [unique[frame][1] for frame in sorted(unique)]
+                elif all_releases_near_end or is_short_clip:
+                    best_seg = max(t_segs, key=lambda seg: len(seg[0]))
+                    t_segs = [best_seg]
+                else:
+                    t_segs = []
             if t_segs:
                 return t_segs, fps, w, h, "TemporalBallistic"
 

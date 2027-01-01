@@ -179,7 +179,8 @@ enum TemporalBallTracker {
 
     private static func candidates(_ previous: Frame, _ current: Frame, _ next: Frame,
                                    videoSize: CGSize, horizontalBounds: ClosedRange<Double>?,
-                                   applyForegroundExclusion: Bool) -> [Node] {
+                                   applyForegroundExclusion: Bool,
+                                   relaxedCameraMotion: Bool = false) -> [Node] {
         let w = current.width
         let h = current.height
         let sx = videoSize.width / CGFloat(w)
@@ -195,8 +196,13 @@ enum TemporalBallTracker {
                 abs(Int(current.gray[i]) - Int(next.gray[i])) >= 14 { moved += 1 }
             checked += 1
         }
-        guard moved * 100 <= checked * 22 else { return [] }
+        let maxMovedPct = relaxedCameraMotion ? 30 : 22
+        guard moved * 100 <= checked * maxMovedPct else { return [] }
 
+        let brightMin = relaxedCameraMotion ? 100 : 92
+        let brightDiff = relaxedCameraMotion ? 18 : 14
+        let darkBg = relaxedCameraMotion ? 175 : 170
+        let darkDiff = relaxedCameraMotion ? 20 : 18
         var mask = [Int8](repeating: 0, count: w * h)
         for y in yMin..<yMax {
             for x in xMin..<xMax {
@@ -204,8 +210,8 @@ enum TemporalBallTracker {
                 let c = Int(current.gray[idx])
                 let p = Int(previous.gray[idx])
                 let n = Int(next.gray[idx])
-                if c >= 92, c - p >= 14, c - n >= 14 { mask[idx] = 1 }
-                else if p >= 170, n >= 170, p - c >= 18, n - c >= 18 { mask[idx] = -1 }
+                if c >= brightMin, c - p >= brightDiff, c - n >= brightDiff { mask[idx] = 1 }
+                else if p >= darkBg, n >= darkBg, p - c >= darkDiff, n - c >= darkDiff { mask[idx] = -1 }
             }
         }
 
@@ -477,22 +483,32 @@ enum TemporalBallTracker {
         let primary = runTracksPass(
             in: frames, videoSize: videoSize, releaseMs: releaseMs,
             horizontalBounds: horizontalBounds, differenceIntervalMs: differenceIntervalMs,
-            cameraAngle: cameraAngle
+            cameraAngle: cameraAngle, relaxedCameraMotion: false
         )
         if !primary.isEmpty || horizontalBounds != nil || differenceIntervalMs >= 50.0 {
             return primary
         }
-        return runTracksPass(
+        let multiScale = runTracksPass(
             in: frames, videoSize: videoSize, releaseMs: releaseMs,
             horizontalBounds: horizontalBounds, differenceIntervalMs: 58.0,
-            cameraAngle: cameraAngle
+            cameraAngle: cameraAngle, relaxedCameraMotion: false
+        )
+        if !multiScale.isEmpty {
+            return multiScale
+        }
+        // 輕度手持微晃高對比度兜底：僅在嚴格模式無檢出時啟用
+        return runTracksPass(
+            in: frames, videoSize: videoSize, releaseMs: releaseMs,
+            horizontalBounds: horizontalBounds, differenceIntervalMs: differenceIntervalMs,
+            cameraAngle: cameraAngle, relaxedCameraMotion: true
         )
     }
 
     private static func runTracksPass(in frames: [Frame], videoSize: CGSize, releaseMs: Double?,
                                       horizontalBounds: ClosedRange<Double>? = nil,
                                       differenceIntervalMs: Double = 33,
-                                      cameraAngle: CameraAngleMode = .behindPitcher) -> [[BallDetectionSample]] {
+                                      cameraAngle: CameraAngleMode = .behindPitcher,
+                                      relaxedCameraMotion: Bool = false) -> [[BallDetectionSample]] {
         guard frames.count >= 7, let first = frames.first else { return [] }
         let stride = max(1, Int((differenceIntervalMs * Double(frames.count - 1) /
                                  max(1, (frames.last?.timestampMs ?? first.timestampMs) - first.timestampMs)).rounded()))
@@ -512,7 +528,8 @@ enum TemporalBallTracker {
                   frames[i + stride].gray.count == frame.gray.count else { continue }
             let points = candidates(frames[i - stride], frame, frames[i + stride],
                                     videoSize: videoSize, horizontalBounds: horizontalBounds,
-                                    applyForegroundExclusion: cameraAngle == .behindPitcher)
+                                    applyForegroundExclusion: cameraAngle == .behindPitcher,
+                                    relaxedCameraMotion: relaxedCameraMotion)
             var nextActive: [[Node]] = []
             for track in active {
                 guard let lastNode = track.last else { continue }

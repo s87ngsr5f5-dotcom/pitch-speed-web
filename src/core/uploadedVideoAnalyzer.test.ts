@@ -121,4 +121,18 @@ describe('FPS probing & dynamic temporal half-frame padding', () => {
     const s120 = makeDiscreteVideoSampler(120);
     expect(await probeFpsWithSampler(0.5, 4.0, s120.sampler)).toBe(120);
   });
+
+  it('locates pitching burst beyond 20s in a 28s clip while ignoring post-pitch camera pan', () => {
+    const samples = [];
+    for (let t = 0; t <= 28.0; t += 0.2) {
+      // 0..21s 准备闲置，22..24s 真实投球，25..28s 结尾移镜（energy=0）
+      const energy = t >= 22.0 && t <= 23.6 ? 0.06 : 0.0002;
+      samples.push({ timeSec: Number(t.toFixed(2)), energy });
+    }
+    const wins = pickPitchScanWindows(28.0, samples, []);
+    expect(wins.length).toBeGreaterThanOrEqual(1);
+    expect(wins[0].startSec).toBeGreaterThanOrEqual(20.5);
+    expect(wins[0].endSec).toBeGreaterThanOrEqual(24.0);
+    expect(wins[0].endSec).toBeLessThanOrEqual(26.5);
+  });
 });

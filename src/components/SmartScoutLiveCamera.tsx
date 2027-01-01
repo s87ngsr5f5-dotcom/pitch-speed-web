@@ -204,10 +204,47 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
   const [progress, setProgress] = useState<number>(1);
   const [isAnimatingRibbon, setIsAnimatingRibbon] = useState<boolean>(false);
   const [liveTrackDots, setLiveTrackDots] = useState<BallDetection[]>([]);
-  const [uploadedPitches, setUploadedPitches] = useState<{ pitch: SmartScoutPitchRecord; catchSec: number }[]>([]);
+  const [uploadedPitches, setUploadedPitches] = useState<
+    { pitch: SmartScoutPitchRecord; releaseSec: number; catchSec: number }[]
+  >([]);
   const [uploadedPitchIndex, setUploadedPitchIndex] = useState(0);
   const shownPitch = uploadedVideoUrl ? uploadedPitches[uploadedPitchIndex]?.pitch ?? currentPitch : currentPitch;
   const displayPitch = shownPitch && shownPitch.id !== dismissedPitchId ? shownPitch : null;
+
+  /** 程式主動定位影片時間點（保護窗內不觸發 seeking 重置，避免清空已測出球路） */
+  const suppressSeekUntilRef = useRef<number>(0);
+  const seekVideoSilently = useCallback((video: HTMLVideoElement | null, targetSec: number) => {
+    if (!video || !Number.isFinite(targetSec)) return false;
+    const maxSec = Number.isFinite(video.duration) && video.duration > 0 ? Math.max(0, video.duration - 0.02) : targetSec;
+    const clamped = Math.max(0, Math.min(maxSec, targetSec));
+    if (Math.abs(video.currentTime - clamped) <= 0.008) return false;
+    suppressSeekUntilRef.current = performance.now() + 600;
+    video.currentTime = clamped;
+    return true;
+  }, []);
+
+  /** 當前顯示投球的有球片段時間區間（秒），供自動跳回與進度滑桿逐幀聯動 */
+  const activeUploadedWindow = useMemo(() => {
+    if (!uploadedVideoUrl || !displayPitch) return null;
+    const entry = uploadedPitches[uploadedPitchIndex];
+    if (entry && entry.pitch.id === displayPitch.id) {
+      return { releaseSec: entry.releaseSec, catchSec: entry.catchSec };
+    }
+    const m = displayPitch.measurement;
+    if (
+      m &&
+      typeof m.catchTimestampMs === 'number' &&
+      typeof m.releaseTimestampMs === 'number' &&
+      Number.isFinite(m.catchTimestampMs) &&
+      Number.isFinite(m.releaseTimestampMs)
+    ) {
+      const catchSec = Math.max(0, m.catchTimestampMs / 1000);
+      const releaseSec = Math.max(0, Math.min(catchSec, m.releaseTimestampMs / 1000));
+      return { releaseSec, catchSec };
+    }
+    return null;
+  }, [displayPitch, uploadedPitchIndex, uploadedPitches, uploadedVideoUrl]);
+
   const selectUploadedPitch = (index: number) => {
     const video = videoRef.current;
     const candidate = uploadedPitches[index];
@@ -215,10 +252,34 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     video.pause();
     setUploadedPitchIndex(index);
     setDismissedPitchId(null);
+    setIsAnimatingRibbon(false);
     setProgress(1);
-    suppressSeekResetRef.current = Math.abs(video.currentTime - candidate.catchSec) > 0.003;
-    if (suppressSeekResetRef.current) video.currentTime = candidate.catchSec;
+    seekVideoSilently(video, candidate.catchSec);
   };
+
+  const replayActiveBallSegment = useCallback(() => {
+    const video = videoRef.current;
+    if (!activeUploadedWindow) {
+      if (progress >= 0.99) setProgress(0.05);
+      setIsAnimatingRibbon((v) => !v);
+      return;
+    }
+    if (video) {
+      video.pause();
+      seekVideoSilently(video, activeUploadedWindow.releaseSec);
+    }
+    setProgress(0.05);
+    setIsAnimatingRibbon(true);
+  }, [activeUploadedWindow, progress, seekVideoSilently]);
+
+  const jumpToBallMoment = useCallback(() => {
+    const video = videoRef.current;
+    if (!video || !activeUploadedWindow) return;
+    video.pause();
+    setIsAnimatingRibbon(false);
+    setProgress(1);
+    seekVideoSilently(video, activeUploadedWindow.catchSec);
+  }, [activeUploadedWindow, seekVideoSilently]);
 
   const lastLiveCatchMsRef = useRef(-Infinity);
   const lastPoseScanMsRef = useRef(-Infinity);
@@ -242,7 +303,6 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
   const yoloSeedTimesRef = useRef<number[]>([]);
   const smartScanTokenRef = useRef<number>(0);
   const timestampOffsetRef = useRef<number | null>(null);
-  const suppressSeekResetRef = useRef<boolean>(false);
   const lastMeasuredCatchSecRef = useRef<number | null>(null);
   const [cameraCheckpoints, setCameraCheckpoints] = useState(() => ({
     behind_pitcher: readCheckpoints('behind_pitcher'),
@@ -717,8 +777,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     const liveCanvas = document.createElement('canvas');
     const liveContext = liveCanvas.getContext('2d', { willReadFrequently: true });
     const resetSource = () => {
-      if (suppressSeekResetRef.current) {
-        suppressSeekResetRef.current = false;
+      if (performance.now() <= suppressSeekUntilRef.current) {
         return;
       }
       smartScanTokenRef.current += 1;
@@ -1860,6 +1919,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     }
 
     let lastTime = performance.now();
+    let lastVideoSyncPerf = 0;
     const durationMs = 1000 / playbackSpeed;
 
     const tick = (now: number) => {
@@ -1867,6 +1927,15 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
       lastTime = now;
       setProgress((prev) => {
         const next = prev + dt / durationMs;
+        const clamped = next >= 1 ? 1 : next;
+        // 同步將上傳影片畫面逐幀推進至有球區間 [releaseSec .. catchSec]，避免畫面停在片尾移鏡廢幀
+        if (activeUploadedWindow && videoRef.current && (now - lastVideoSyncPerf >= 32 || clamped >= 1)) {
+          lastVideoSyncPerf = now;
+          const targetSec =
+            activeUploadedWindow.releaseSec +
+            (activeUploadedWindow.catchSec - activeUploadedWindow.releaseSec) * clamped;
+          seekVideoSilently(videoRef.current, targetSec);
+        }
         if (next >= 1) {
           setIsAnimatingRibbon(false);
           return 1;
@@ -1880,7 +1949,7 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
     };
-  }, [isAnimatingRibbon, playbackSpeed]);
+  }, [activeUploadedWindow, isAnimatingRibbon, playbackSpeed, seekVideoSilently]);
 
   const stageW = STAGE_W;
   const stageH = STAGE_H;
@@ -2187,43 +2256,73 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
                 if (results.length > 1) {
                   measuredInFileRef.current += results.length;
                   const timestamp = new Date().toISOString();
-                  setUploadedPitches(results.map(({ record, catchSec }, index) => ({
+                  const mapped = results.map(({ record, releaseSec, catchSec }, index) => ({
                     pitch: { ...record, id: onNewMeasuredPitch(record), pitchNumber: index + 1, timestamp },
-                    catchSec,
-                  })));
+                    releaseSec: Math.max(0, Math.min(video.duration || Infinity, releaseSec)),
+                    catchSec: Math.max(0, Math.min(video.duration || Infinity, catchSec)),
+                  }));
+                  setUploadedPitches(mapped);
                   setUploadedPitchIndex(0);
                   setDismissedPitchId(null);
                   setProgress(1);
                   setCaptureMessage('');
                   resetTrack();
-                  if (result && Math.abs(video.currentTime - result.catchSec) > 0.003) {
-                    suppressSeekResetRef.current = true;
-                    video.currentTime = result.catchSec;
+                  if (mapped[0]) {
+                    lastMeasuredCatchSecRef.current = mapped[0].catchSec;
+                    video.pause();
+                    seekVideoSilently(video, mapped[0].catchSec);
+                    window.setTimeout(() => {
+                      if (smartScanTokenRef.current === myToken) {
+                        seekVideoSilently(video, mapped[0].catchSec);
+                      }
+                    }, 160);
                   }
                   return;
                 }
                 if (result) {
                   measuredInFileRef.current += 1;
                   const catchSec = Math.max(0, Math.min(video.duration || Infinity, result.catchSec));
+                  const releaseSec = Math.max(0, Math.min(catchSec, result.releaseSec));
                   lastMeasuredCatchSecRef.current = catchSec;
                   setDismissedPitchId(null);
                   setCaptureMessage('');
                   resetTrack();
-                  setProgress(0.06);
-                  setIsAnimatingRibbon(true);
 
-                  // 將畫面定格在球進捕手手套的真實瞬間（避免片尾轉鏡拍到腳架或走離投手丘）
+                  // 強制離開片尾移鏡廢畫面，將畫面精準跳回球進手套的真實瞬間並存檔縮圖，同步寫入 uploadedPitches 供「重播有球片段」使用
+                  video.pause();
+                  let committed = false;
                   const commitWithSnapshot = () => {
-                    if (smartScanTokenRef.current !== myToken) return;
-                    onNewMeasuredPitch({
+                    if (committed || smartScanTokenRef.current !== myToken) return;
+                    committed = true;
+                    const pitchId = onNewMeasuredPitch({
                       ...result.record,
                       snapshotUrl: captureVideoSnapshot(),
                     });
+                    setUploadedPitches([
+                      {
+                        pitch: {
+                          ...result.record,
+                          id: pitchId,
+                          pitchNumber: 1,
+                          timestamp: new Date().toISOString(),
+                        },
+                        releaseSec,
+                        catchSec,
+                      },
+                    ]);
+                    setUploadedPitchIndex(0);
+                    setProgress(0.06);
+                    setIsAnimatingRibbon(true);
                   };
-                  if (Number.isFinite(catchSec) && Math.abs(video.currentTime - catchSec) > 0.08) {
-                    suppressSeekResetRef.current = true;
+                  if (Number.isFinite(catchSec) && seekVideoSilently(video, catchSec)) {
                     video.addEventListener('seeked', commitWithSnapshot, { once: true });
-                    video.currentTime = catchSec;
+                    window.setTimeout(() => {
+                      if (smartScanTokenRef.current !== myToken) return;
+                      if (!committed) commitWithSnapshot();
+                      if (Math.abs(video.currentTime - catchSec) > 0.12) {
+                        seekVideoSilently(video, catchSec);
+                      }
+                    }, 220);
                   } else {
                     commitWithSnapshot();
                   }
@@ -2246,10 +2345,10 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
             measuredInFileRef.current > 0 &&
             lastMeasuredCatchSecRef.current !== null &&
             Number.isFinite(lastMeasuredCatchSecRef.current) &&
-            Math.abs(video.currentTime - lastMeasuredCatchSecRef.current) > 0.45
+            Math.abs(video.currentTime - lastMeasuredCatchSecRef.current) > 0.3
           ) {
-            suppressSeekResetRef.current = true;
-            video.currentTime = Math.min(video.duration || Infinity, lastMeasuredCatchSecRef.current);
+            video.pause();
+            seekVideoSilently(video, Math.min(video.duration || Infinity, lastMeasuredCatchSecRef.current));
           }
 
           if (measuredInFileRef.current === 0) {
@@ -2544,13 +2643,36 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
             改回自動辨識
           </button>
         )}
+        {uploadedVideoUrl && activeUploadedWindow && !calibrating && !choosingRegion && (
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-1.5">
+            <span className="rounded-full bg-emerald-500/20 border border-emerald-400/40 px-2.5 py-0.5 text-[11px] font-bold text-emerald-200 tabular-nums">
+              有球 {activeUploadedWindow.releaseSec.toFixed(2)}s–{activeUploadedWindow.catchSec.toFixed(2)}s
+            </span>
+            <button
+              type="button"
+              onClick={replayActiveBallSegment}
+              className="rounded-full bg-white/15 hover:bg-white/25 px-2.5 py-1 text-[11px] font-bold text-white transition"
+            >
+              ▶ 重播有球段落
+            </button>
+            <button
+              type="button"
+              onClick={jumpToBallMoment}
+              className="rounded-full bg-white/10 hover:bg-white/20 px-2.5 py-1 text-[11px] font-semibold text-sky-200 transition"
+            >
+              定格進手套
+            </button>
+          </div>
+        )}
         {uploadedVideoUrl && uploadedPitches.length > 1 && (
           <label className="mt-2 flex items-center justify-center gap-2">
             投球列表
             <select className="rounded-lg bg-slate-900 px-2 py-1 text-white" value={uploadedPitchIndex}
               onChange={(event) => selectUploadedPitch(Number(event.currentTarget.value))}>
-              {uploadedPitches.map(({ pitch, catchSec }, index) => (
-                <option key={pitch.id} value={index}>{index + 1} · {catchSec.toFixed(1)} 秒 · {pitch.speedKmh} km/h</option>
+              {uploadedPitches.map(({ pitch, releaseSec, catchSec }, index) => (
+                <option key={pitch.id} value={index}>
+                  第 {index + 1} 球 · {releaseSec.toFixed(1)}–{catchSec.toFixed(1)} 秒 · {pitch.speedKmh} km/h
+                </option>
               ))}
             </select>
           </label>
@@ -2893,14 +3015,29 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
           </div>
         )}
 
-        {/* 最下方：播放/暫停鈕與白色逐幀時間軸滑桿 */}
+        {/* 最下方：播放/暫停鈕與白色逐幀時間軸滑桿（上傳影片時與有球段落畫面逐幀聯動） */}
         <div className="flex items-center gap-2.5 px-1">
           <button
             type="button"
             disabled={!displayPitch}
             onClick={() => {
-              if (progress >= 0.99) setProgress(0.05);
-              setIsAnimatingRibbon((v) => !v);
+              if (isAnimatingRibbon) {
+                setIsAnimatingRibbon(false);
+                return;
+              }
+              if (activeUploadedWindow && videoRef.current) {
+                videoRef.current.pause();
+                const startP = progress >= 0.99 ? 0.05 : progress;
+                setProgress(startP);
+                seekVideoSilently(
+                  videoRef.current,
+                  activeUploadedWindow.releaseSec +
+                    (activeUploadedWindow.catchSec - activeUploadedWindow.releaseSec) * startP
+                );
+              } else if (progress >= 0.99) {
+                setProgress(0.05);
+              }
+              setIsAnimatingRibbon(true);
             }}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white text-neutral-950 font-bold text-xs shadow disabled:opacity-40"
           >
@@ -2914,8 +3051,17 @@ export const SmartScoutLiveCamera: React.FC<SmartScoutLiveCameraProps> = ({
             value={progress}
             disabled={!displayPitch}
             onChange={(e) => {
+              const nextP = Number(e.target.value);
               setIsAnimatingRibbon(false);
-              setProgress(Number(e.target.value));
+              setProgress(nextP);
+              if (activeUploadedWindow && videoRef.current) {
+                videoRef.current.pause();
+                seekVideoSilently(
+                  videoRef.current,
+                  activeUploadedWindow.releaseSec +
+                    (activeUploadedWindow.catchSec - activeUploadedWindow.releaseSec) * nextP
+                );
+              }
             }}
             className="h-2 w-full cursor-pointer appearance-none rounded-full bg-white/40 accent-white disabled:opacity-40"
           />
