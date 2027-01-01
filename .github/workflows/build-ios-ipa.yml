@@ -2,11 +2,27 @@ name: Build iPhone Native App (.ipa + CoreML)
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: '同时发布至 GitHub Releases 并挂载 .ipa 供直接下载'
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: 'Release 标签名（留空时自动使用 v-build-<run_number>）'
+        required: false
+        default: ''
+        type: string
   push:
     branches: [main]
     paths:
       - "ios-app/**"
       - ".github/workflows/build-ios-ipa.yml"
+  release:
+    types: [published]
+
+permissions:
+  contents: write
 
 jobs:
   build-ios:
@@ -19,6 +35,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+
+      - name: Cache pip packages for CoreML export
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/pip
+          key: ${{ runner.os }}-pip-coreml-py311-v1
+          restore-keys: |
+            ${{ runner.os }}-pip-coreml-py311-
 
       - name: Install xcodegen and CoreML conversion tools
         run: |
@@ -85,3 +109,24 @@ jobs:
           name: SmartScoutPro-iPhone-IPA
           path: ios-app/build/SmartScoutPro-unsigned.ipa
           retention-days: 30
+
+      - name: Determine Release Tag
+        id: release_meta
+        if: github.event_name == 'release' || inputs.publish_release == true
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
+            echo "tag=${{ github.event.release.tag_name }}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            echo "tag=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v-ios-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish iPhone .ipa to GitHub Releases
+        if: github.event_name == 'release' || inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_meta.outputs.tag }}
+          name: SmartScout Pro iOS (${{ steps.release_meta.outputs.tag }})
+          generate_release_notes: true
+          files: ios-app/build/SmartScoutPro-unsigned.ipa
