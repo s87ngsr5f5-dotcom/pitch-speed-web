@@ -204,6 +204,88 @@ describe('extractFlyingBallTrackFromFrames (Hybrid Temporal+Pose Ballistic Track
     expect(flightMs).toBeGreaterThanOrEqual(450);
     expect(flightMs).toBeLessThanOrEqual(600);
   });
+
+  it('tracks high-speed 60fps and 120fps trajectories using adaptive stride', () => {
+    const pw = 360;
+    const ph = 640;
+    // 60fps（24 帧飞行约 383ms）
+    const frames60: MotionFrame[] = Array.from({ length: 34 }, (_, i) => {
+      const k = i - 4;
+      const inFlight = k >= 0 && k < 24;
+      return makeFrame(pw, ph, i * (1000 / 60), 65, inFlight ? (g) => {
+        const sz = Math.max(3, 9 - k * 0.25);
+        drawRect(g, pw, ph, 130 + k * 5.2, 220 + k * 2.1, sz, sz, 235);
+      } : undefined);
+    });
+    const dets60 = extractFlyingBallTrackFromFrames(frames60, pw, ph, pw, ph);
+    expect(dets60.length).toBeGreaterThanOrEqual(16);
+
+    // 120fps（48 帧飞行约 392ms）
+    const frames120: MotionFrame[] = Array.from({ length: 64 }, (_, i) => {
+      const k = i - 6;
+      const inFlight = k >= 0 && k < 48;
+      return makeFrame(pw, ph, i * (1000 / 120), 65, inFlight ? (g) => {
+        const sz = Math.max(3, 9 - k * 0.12);
+        drawRect(g, pw, ph, 130 + k * 2.6, 220 + k * 1.05, sz, sz, 235);
+      } : undefined);
+    });
+    const dets120 = extractFlyingBallTrackFromFrames(frames120, pw, ph, pw, ph);
+    expect(dets120.length).toBeGreaterThanOrEqual(30);
+  });
+
+  it('tracks elongated motion-blurred streaks (aspect 4.5-5.0) and recovers low-contrast middle frames', () => {
+    const pw = 400;
+    const ph = 700;
+    const frames: MotionFrame[] = Array.from({ length: 22 }, (_, i) => {
+      const k = i - 3;
+      const inFlight = k >= 0 && k < 14;
+      return makeFrame(pw, ph, i * 33.33, 70, inFlight ? (g) => {
+        const cx = 140 + k * 12;
+        const cy = 240 + k * 5;
+        // 中间帧 (k=4, k=8) 为低对比度模糊拖影 (c=82 -> d1=d2=12 < 14) 且拉长 aspect≈4.67 (14x3)
+        const isLowContrastBlur = k === 4 || k === 8;
+        const val = isLowContrastBlur ? 82 : 225;
+        const bw = k < 6 ? 14 : Math.max(4, 10 - (k - 6));
+        const bh = k < 6 ? 3 : Math.max(4, 10 - (k - 6));
+        drawRect(g, pw, ph, cx, cy, bw, bh, val);
+      } : undefined);
+    });
+
+    const dets = extractFlyingBallTrackFromFrames(frames, pw, ph, pw, ph);
+    expect(dets.length).toBeGreaterThanOrEqual(11);
+    // 验证低对比度中间帧 (ts=7*33.33≈233.3, 11*33.33≈366.6) 被成功补采接通
+    const hasMid1 = dets.some((d) => Math.abs(d.timestampMs - 7 * 33.33) < 5);
+    const hasMid2 = dets.some((d) => Math.abs(d.timestampMs - 11 * 33.33) < 5);
+    expect(hasMid1).toBe(true);
+    expect(hasMid2).toBe(true);
+  });
+
+  it('merges collinear fragmented streak pieces and falls back to wider stride when long streaks self-cancel', () => {
+    const pw = 420;
+    const ph = 700;
+    // 长拖影（宽 24px，每帧步进 14px）：在主步长 1 帧 (31.25ms) 时首尾重叠自消仅剩极窄边缘或空洞；
+    // 在中间帧同时模拟拖影断裂成两块间距 5px 的碎片，验证同帧合并与多尺度 60ms 步长回退
+    const frames: MotionFrame[] = Array.from({ length: 24 }, (_, i) => {
+      const k = i - 4;
+      const inFlight = k >= 0 && k < 14;
+      return makeFrame(pw, ph, i * 33.33, 68, inFlight ? (g) => {
+        const cx = 120 + k * 14;
+        const cy = 260 + k * 5;
+        if (k === 6) {
+          // 断裂为两小段（水平间距 <= 6px，垂直偏差 0px）
+          drawRect(g, pw, ph, cx - 7, cy, 7, 4, 225);
+          drawRect(g, pw, ph, cx + 5, cy, 7, 4, 225);
+        } else {
+          const bw = k < 7 ? 24 : 7;
+          const bh = k < 7 ? 4 : 5;
+          drawRect(g, pw, ph, cx, cy, bw, bh, 225);
+        }
+      } : undefined);
+    });
+
+    const dets = extractFlyingBallTrackFromFrames(frames, pw, ph, pw, ph);
+    expect(dets.length).toBeGreaterThanOrEqual(10);
+  });
 });
 
 it('requires sustained perspective change for a ball coming toward the catcher', () => {

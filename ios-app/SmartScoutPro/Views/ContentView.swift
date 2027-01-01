@@ -260,6 +260,18 @@ struct ContentView: View {
         }
     }
 
+    private var fpsBadgeText: String {
+        let telemetry = camera.fpsTelemetry
+        return telemetry.isBelowTarget
+            ? "實測 \(Int(telemetry.measuredFps.rounded()))fps"
+            : "\(camera.activeFps)fps"
+    }
+
+    private var fpsBadgeColor: Color {
+        if camera.fpsTelemetry.isBelowTarget { return .yellow }
+        return camera.activeFps >= 120 ? .orange : .white
+    }
+
     private var topBar: some View {
         HStack(spacing: 6) {
             Button {
@@ -304,12 +316,12 @@ struct ContentView: View {
             Button {
                 camera.toggleHighSpeedFps()
             } label: {
-                Text("\(camera.activeFps)fps")
+                Text(fpsBadgeText)
                     .font(.caption2.weight(.bold))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 6)
                     .background(Color.black.opacity(0.62), in: Capsule())
-                    .foregroundColor(camera.activeFps >= 120 ? .orange : .white)
+                    .foregroundColor(fpsBadgeColor)
             }
 
             Spacer()

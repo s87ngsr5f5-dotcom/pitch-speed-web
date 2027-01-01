@@ -151,6 +151,46 @@ struct MeasuredPitch: Identifiable {
 final class PitchPhysicsEngine {
     static let maxSampleGapMs: Double = 145.0
 
+    /// 計算等效直徑 sqrt(w * h)，避免高速模糊拉長干擾透視 sizeRatio 判定
+    static func equivDiameter(_ sample: BallDetectionSample) -> CGFloat {
+        sqrt(max(1.0, sample.width * sample.height))
+    }
+
+    /// 三幀差分動態半幀補償：0.5 * min(33.4, medianDt)
+    static func temporalHalfFramePadMs(for timestampsMs: [Double]) -> Double {
+        var dts: [Double] = []
+        for i in 1..<timestampsMs.count {
+            let dt = timestampsMs[i] - timestampsMs[i - 1]
+            if dt >= 1.0 && dt <= 200.0 {
+                dts.append(dt)
+            }
+        }
+        guard !dts.isEmpty else { return 16.7 }
+        dts.sort()
+        let medianDt = dts[dts.count / 2]
+        return 0.5 * min(33.4, medianDt)
+    }
+
+    /// 為 3 幀差分軌跡補上端點動態半幀補償（若總跨距落在 300..<395ms 的高速區間）
+    static func applyTemporalHalfFramePadding(_ detections: [BallDetectionSample]) -> [BallDetectionSample] {
+        guard detections.count >= 6,
+              let first = detections.first,
+              let last = detections.last else { return detections }
+        let rawSpan = last.timestampMs - first.timestampMs
+        guard rawSpan >= 300.0, rawSpan < 395.0 else { return detections }
+        let halfPad = temporalHalfFramePadMs(for: detections.map(\.timestampMs))
+        var updated = detections
+        updated[0] = BallDetectionSample(
+            timestampMs: first.timestampMs - halfPad,
+            x: first.x, y: first.y, width: first.width, height: first.height, confidence: first.confidence
+        )
+        updated[updated.count - 1] = BallDetectionSample(
+            timestampMs: last.timestampMs + halfPad,
+            x: last.x, y: last.y, width: last.width, height: last.height, confidence: last.confidence
+        )
+        return updated
+    }
+
     func cleanAndSmooth(_ track: [BallDetectionSample], videoWidth: CGFloat) -> [BallDetectionSample] {
         guard track.count >= 4 else { return track }
         let maxJump = max(24.0, videoWidth * 0.16)
@@ -279,12 +319,12 @@ final class PitchPhysicsEngine {
                     let lastDet = detections[e]
                     let earlyEnd = min(e, s + 2)
                     let lateStart = max(s, e - 2)
-                    let earlySzs = detections[s...earlyEnd].map { max($0.width, $0.height) }
-                    let lateSzs = detections[lateStart...e].map { max($0.width, $0.height) }
-                    let maxEarly = earlySzs.max() ?? max(firstDet.width, firstDet.height)
-                    let minEarly = earlySzs.min() ?? max(firstDet.width, firstDet.height)
-                    let maxLate = lateSzs.max() ?? max(lastDet.width, lastDet.height)
-                    let minLate = lateSzs.min() ?? max(lastDet.width, lastDet.height)
+                    let earlySzs = detections[s...earlyEnd].map { Self.equivDiameter($0) }
+                    let lateSzs = detections[lateStart...e].map { Self.equivDiameter($0) }
+                    let maxEarly = earlySzs.max() ?? Self.equivDiameter(firstDet)
+                    let minEarly = earlySzs.min() ?? Self.equivDiameter(firstDet)
+                    let maxLate = lateSzs.max() ?? Self.equivDiameter(lastDet)
+                    let minLate = lateSzs.min() ?? Self.equivDiameter(lastDet)
                     let sizeRatio = max(maxEarly / max(1, minLate), maxLate / max(1, minEarly))
                     let span = hypot(Double(points[e].x - points[s].x), Double(points[e].y - points[s].y))
                     var arcSpan = span
@@ -297,8 +337,13 @@ final class PitchPhysicsEngine {
                     let lateAverage = lateSzs.reduce(0, +) / CGFloat(lateSzs.count)
                     let isApproaching = cameraAngle != .behindCatcher || lateAverage >= earlyAverage * 1.12
                     let isOblique = sizeRatio >= 1.12 && span >= 0.12
-                    let relPad = (adjustForSparseDetections && s == segStart && steps[s].dt > 45) ? 33.37 : 0.0
-                    let catPad = (adjustForSparseDetections && e == segEnd && steps[e - 1].dt > 45 && sizeRatio >= 1.50) ? 33.37 : 0.0
+                    // 稀疏掉幀 1 幀補偵測：30fps 保留 33.37ms，僅高幀率 (medianDt <= 22ms) 依實際幀距縮放
+                    let segDts = (s..<e).map { steps[$0].dt }.filter { $0 > 0 }.sorted()
+                    let segMedianDt = segDts.isEmpty ? 33.37 : segDts[segDts.count / 2]
+                    let sparsePadMs = segMedianDt <= 22.0 ? min(33.37, segMedianDt) : 33.37
+                    let sparseGapThresh = segMedianDt <= 22.0 ? segMedianDt * 1.65 : 45.0
+                    let relPad = (adjustForSparseDetections && s == segStart && steps[s].dt > sparseGapThresh) ? sparsePadMs : 0.0
+                    let catPad = (adjustForSparseDetections && e == segEnd && steps[e - 1].dt > sparseGapThresh && sizeRatio >= 1.50) ? sparsePadMs : 0.0
                     // 亞幀進手套端點修正：扣除最後一幀球已落入捕手手套的死時間
                     var subCatchTrim = 0.0
                     if e - s >= 3 {
@@ -340,8 +385,8 @@ final class PitchPhysicsEngine {
                 let first = cleaned.first!
                 let last = cleaned.last!
                 let flightMs = last.timestampMs - first.timestampMs
-                let sSz = max(first.width, first.height)
-                let eSz = max(last.width, last.height)
+                let sSz = Self.equivDiameter(first)
+                let eSz = Self.equivDiameter(last)
                 let sizeRatio = max(sSz / max(1, eSz), eSz / max(1, sSz))
                 let fdx = last.x - first.x
                 let fdy = last.y - first.y

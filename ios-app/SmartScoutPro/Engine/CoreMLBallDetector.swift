@@ -213,8 +213,11 @@ final class CoreMLBallDetector {
             let bw = bwIn * sx
             let bh = bhIn * sy
             let ny = cy / srcH
-            let aspect = max(bw / max(1, bh), bh / max(1, bw))
-            guard ny >= 0.08, ny <= 0.78, aspect <= 2.4, bw <= srcW * 0.14, bh <= srcH * 0.10 else { continue }
+            let shortSide = min(bw, bh)
+            let aspect = max(bw, bh) / max(1, shortSide)
+            let maxBlurShortSide = min(min(srcW, srcH) * 0.045, 32.0)
+            let validAspect = aspect <= 4.5 && (aspect <= 2.4 || shortSide <= maxBlurShortSide)
+            guard ny >= 0.08, ny <= 0.78, validAspect, bw <= srcW * 0.16, bh <= srcH * 0.12 else { continue }
             if picked.contains(where: { hypot(cx - $0.x, cy - $0.y) < minDist }) { continue }
             picked.append(BallDetectionSample(timestampMs: timestampMs, x: cx, y: cy, width: bw, height: bh, confidence: sc))
             if picked.count >= maxK { break }
@@ -309,8 +312,11 @@ final class CoreMLBallDetector {
             let cy = ry1 + (cyIn - padY) * sy
             let bw = bwIn * sx
             let bh = bhIn * sy
-            let aspect = max(bw / max(1, bh), bh / max(1, bw))
-            guard aspect <= 2.4 else { continue }
+            let shortSide = min(bw, bh)
+            let aspect = max(bw, bh) / max(1, shortSide)
+            let maxBlurShortSide = min(min(srcW, srcH) * 0.045, 32.0)
+            guard aspect <= 4.5, (aspect <= 2.4 || shortSide <= maxBlurShortSide),
+                  bw <= srcW * 0.16, bh <= srcH * 0.12 else { continue }
             let d = hypot(cx - predX, cy - predY)
             if d <= bestDist {
                 bestDist = d

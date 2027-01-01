@@ -381,13 +381,24 @@ if (fs.existsSync(workerPath)) {
   }
 }
 
-const cameraPath = path.join(ROOT, 'src/components/CameraStream.tsx');
-if (fs.existsSync(cameraPath)) {
-  const camText = fs.readFileSync(cameraPath, 'utf8');
-  if (/\bplaysInline\b/.test(camText) && /\bmuted\b/.test(camText)) {
-    pass('CameraStream.tsx 已具備 iOS Safari 必需的 playsInline 與 muted 屬性');
+const videoComponentPaths = [
+  'src/components/CameraStream.tsx',
+  'src/components/SmartScoutLiveCamera.tsx',
+  'src/components/VideoFlightReview.tsx',
+];
+for (const relPath of videoComponentPaths) {
+  const fullPath = path.join(ROOT, relPath);
+  if (!fs.existsSync(fullPath)) {
+    fail(`缺少影片/相機元件檔案：${relPath}`);
+    continue;
+  }
+  const compText = fs.readFileSync(fullPath, 'utf8');
+  if (!/<video\b/.test(compText)) {
+    fail(`${relPath} 未偵測到 <video 元素`);
+  } else if (/\bplaysInline\b/.test(compText) && /\bmuted\b/.test(compText)) {
+    pass(`${relPath} 已具備 iOS Safari 必需的 playsInline 與 muted 屬性`);
   } else {
-    fail('CameraStream.tsx 缺少 playsInline 或 muted，iOS Safari 將無法內嵌播放鏡頭串流');
+    fail(`${relPath} 缺少 playsInline 或 muted，iOS Safari 將無法內嵌播放鏡頭或影片串流`);
   }
 }
 

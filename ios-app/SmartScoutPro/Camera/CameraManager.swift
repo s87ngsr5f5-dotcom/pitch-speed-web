@@ -7,6 +7,13 @@ import SwiftUI
 import UIKit
 import Vision
 
+/// 相機目標幀率與實測幀率遙測狀態
+struct FpsTelemetry: Equatable {
+    let targetFps: Int
+    let measuredFps: Double
+    let isBelowTarget: Bool
+}
+
 /// Continuous 60fps rear camera + CoreML Apple Neural Engine 640px/320px ball tracker +
 /// static background noise suppression + seamless hardware H.264 auto-recording into iPhone Photos.
 final class CameraManager: NSObject, ObservableObject {
@@ -14,6 +21,7 @@ final class CameraManager: NSObject, ObservableObject {
 
     @Published var isRunning = false
     @Published var activeFps: Int = 60
+    @Published var fpsTelemetry = FpsTelemetry(targetFps: 60, measuredFps: 60, isBelowTarget: false)
     @Published var isModelReady = false
     @Published var statusText = "準備中..."
     @Published var reviewFrame: UIImage?
@@ -48,6 +56,8 @@ final class CameraManager: NSObject, ObservableObject {
 
     private let temporalQueue = DispatchQueue(label: "com.smartscout.camera.temporal", qos: .userInitiated)
     private var liveMotionFrames: [TemporalBallTracker.Frame] = []
+    private var recentFramePtsMs: [Double] = []
+    private var lastTelemetryUpdateMs = -Double.infinity
     private var flightCalibration: FlightCalibration?
     private var calibrationToken = UUID()
     private var calibratedScanPending = false
@@ -84,6 +94,8 @@ final class CameraManager: NSObject, ObservableObject {
         lastPoseRefinementMs = -.infinity
         lastQuickReleaseMs = -.infinity
         lastLivePitchReleaseMs = -.infinity
+        recentFramePtsMs.removeAll()
+        lastTelemetryUpdateMs = -.infinity
         liveMotionFrames.removeAll()
         activeTrack.removeAll()
         recentBallFrames.removeAll()
@@ -295,8 +307,14 @@ final class CameraManager: NSObject, ObservableObject {
         let running = session.isRunning
         let period = CMTimeGetSeconds(device.activeVideoMinFrameDuration)
         let fps = period.isFinite && period > 0 ? Int((1 / period).rounded()) : max(30, Int(chosenFps))
+        let target = Int(targetFps.rounded())
         DispatchQueue.main.async {
             self.activeFps = fps
+            self.fpsTelemetry = FpsTelemetry(
+                targetFps: target,
+                measuredFps: Double(fps),
+                isBelowTarget: fps > 0 && Double(fps) < Double(target) * 0.85
+            )
             self.isRunning = running
             self.statusText = running ? "\(fps)fps 等待投球" : "相機啟動失敗，請重試"
         }
@@ -510,7 +528,10 @@ final class CameraManager: NSObject, ObservableObject {
 
             let videoComp = AVMutableVideoComposition()
             videoComp.renderSize = renderSize
-            videoComp.frameDuration = CMTime(value: 1, timescale: 60)
+            let nominal = Double(videoTrack.nominalFrameRate)
+            let fallbackFps = Double(self?.preferredFps ?? 60)
+            let actualFps = (nominal.isFinite && nominal >= 20 && nominal <= 240) ? nominal : max(24, min(240, fallbackFps))
+            videoComp.frameDuration = CMTime(value: 1, timescale: CMTimeScale(actualFps.rounded()))
             videoComp.animationTool = AVVideoCompositionCoreAnimationTool(
                 postProcessingAsVideoLayer: videoLayer,
                 in: parentLayer
@@ -825,7 +846,7 @@ final class CameraManager: NSObject, ObservableObject {
                             }
                             for event in distantGate.releases { distantReleases[event.releaseMs] = event }
                         }
-                        if tsMs - (temporalFrames.last?.timestampMs ?? -.infinity) >= (activeFps <= 40 ? 1 : 27),
+                        if tsMs - (temporalFrames.last?.timestampMs ?? -.infinity) > 0,
                            let frame = TemporalBallTracker.Frame(
                             pixelBuffer: pb, timestampMs: tsMs,
                             exclusion: angle == .behindPitcher
@@ -878,7 +899,9 @@ final class CameraManager: NSObject, ObservableObject {
                         guard let first = track.first, let last = track.last else { return false }
                         return range.contains(first.timestampMs) && range.contains(last.timestampMs)
                     }
-                    let trials = [(yoloTrack, true)] + temporalCandidates.map { ($0, false) }
+                    let trials = [(yoloTrack, true)] + temporalCandidates.map {
+                        (PitchPhysicsEngine.applyTemporalHalfFramePadding($0), false)
+                    }
                     for (trial, sparse) in trials {
                         guard let pitch = self.physics.finalizePitch(
                                 detections: trial, videoWidth: w, videoHeight: h, cameraAngle: angle,
@@ -1026,7 +1049,7 @@ final class CameraManager: NSObject, ObservableObject {
         var checkedArrivals = 0
         for track in candidates {
             guard let first = track.first, let end = track.last,
-                  abs(first.timestampMs - release) <= 150, track.count >= 8,
+                  abs(first.timestampMs - release) <= 150, track.count >= 6,
                   last.timestampMs - end.timestampMs >= 200 else { continue }
             if let measured {
                 guard abs(end.timestampMs - measured.catchTimestampMs) <= 150,
@@ -1053,7 +1076,7 @@ final class CameraManager: NSObject, ObservableObject {
                       hypot(first.x - releaseWrist.x, first.y - releaseWrist.y) <= min(videoWidth, videoHeight) * 0.11
                 else { continue }
             }
-            if (measured == nil || !arms.isEmpty) &&
+            if !arms.isEmpty &&
                 !arms.contains(where: { $0.containsRelease(releasePoint, imageHeight: videoHeight) }) {
                 continue
             }
@@ -1073,11 +1096,22 @@ final class CameraManager: NSObject, ObservableObject {
                 let contact = TemporalBallTracker.bracketGloveContact(in: track, catchMs: end.timestampMs, glove: glove) ??
                     TemporalBallTracker.clipAtGloveEntry(in: track, catchMs: end.timestampMs,
                                                         frameTimesMs: frameTimesMs, glove: glove)
+                let padded = PitchPhysicsEngine.applyTemporalHalfFramePadding(contact ?? track)
                 guard let refined = self.physics.finalizePitch(
-                    detections: contact ?? track, videoWidth: videoWidth, videoHeight: videoHeight, cameraAngle: angle,
+                    detections: padded, videoWidth: videoWidth, videoHeight: videoHeight, cameraAngle: angle,
                     distanceMeters: distance, pitchNumber: pitchNumber, adjustForSparseDetections: false),
-                    refined.detectionCount >= (contact == nil ? (measured?.detectionCount ?? 8) : 8) else { continue }
+                    refined.detectionCount >= (contact == nil ? (measured?.detectionCount ?? 6) : 6) else { continue }
                 return refined
+            }
+            // 無捕手 / 遠距投球網安全放行：若畫面中找不到捕手手套，仍放行通過物理走廊檢驗的投手正後方球路
+            if angle == .behindPitcher {
+                let paddedFallback = PitchPhysicsEngine.applyTemporalHalfFramePadding(track)
+                if let refined = self.physics.finalizePitch(
+                    detections: paddedFallback, videoWidth: videoWidth, videoHeight: videoHeight, cameraAngle: angle,
+                    distanceMeters: distance, pitchNumber: pitchNumber, adjustForSparseDetections: false),
+                   refined.detectionCount >= (measured?.detectionCount ?? 6) {
+                    return refined
+                }
             }
         }
         return nil
@@ -1128,13 +1162,50 @@ extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate {
             resetCaptureWindow()
         }
         appendToWriter(sampleBuffer, width: w, height: h)
-        if tsMs - (liveMotionFrames.last?.timestampMs ?? -.infinity) >= (activeFps <= 40 ? 1 : 27),
+        // 由真實 CMSampleBuffer PTS 滑動視窗計算實測 FPS（低光降頻或熱節流皆如實反映並維持追蹤）
+        recentFramePtsMs.append(tsMs)
+        if recentFramePtsMs.count > 30 {
+            recentFramePtsMs.removeFirst(recentFramePtsMs.count - 30)
+        }
+        var currentMeasuredFps = Double(preferredFps)
+        if recentFramePtsMs.count >= 11 {
+            var dts: [Double] = []
+            for idx in 1..<recentFramePtsMs.count {
+                let dt = recentFramePtsMs[idx] - recentFramePtsMs[idx - 1]
+                if dt >= 1.0 && dt <= 500.0 { dts.append(dt) }
+            }
+            if dts.count >= 10 {
+                dts.sort()
+                let medianDt = dts[dts.count / 2]
+                currentMeasuredFps = min(240.0, max(1.0, 1000.0 / medianDt))
+                if tsMs - lastTelemetryUpdateMs >= 400.0 {
+                    lastTelemetryUpdateMs = tsMs
+                    let target = preferredFps
+                    let telemetry = FpsTelemetry(
+                        targetFps: target,
+                        measuredFps: (currentMeasuredFps * 10).rounded() / 10,
+                        isBelowTarget: currentMeasuredFps > 0 && currentMeasuredFps < Double(target) * 0.85
+                    )
+                    let roundedFps = max(1, Int(currentMeasuredFps.rounded()))
+                    DispatchQueue.main.async {
+                        self.fpsTelemetry = telemetry
+                        self.activeFps = roundedFps
+                    }
+                }
+            }
+        }
+        // 移除 27ms 降採樣截斷，保留原生 60fps；若高於 75fps (如 120fps) 採 ~75Hz 寫入並嚴格限制 <=180 幀防 OOM
+        let minStepMs = currentMeasuredFps > 75.0 ? 13.0 : 0.0
+        if tsMs - (liveMotionFrames.last?.timestampMs ?? -.infinity) >= minStepMs,
            let frame = TemporalBallTracker.Frame(pixelBuffer: pb, timestampMs: tsMs, exclusion: nil) {
             if let last = liveMotionFrames.last, last.width != frame.width || last.height != frame.height {
                 resetCaptureWindow()
             }
             liveMotionFrames.append(frame)
-            liveMotionFrames.removeAll { tsMs - $0.timestampMs > 3300 }
+            liveMotionFrames.removeAll { tsMs - $0.timestampMs > 3000 }
+            if liveMotionFrames.count > 180 {
+                liveMotionFrames.removeFirst(liveMotionFrames.count - 180)
+            }
             if let calibration = flightCalibration {
                 scanCalibratedFlight(calibration, at: tsMs, size: previewSize)
             } else {

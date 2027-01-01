@@ -1,4 +1,5 @@
 import { BallDetection } from '../types';
+import { equivalentBallDiameter } from './ballFilter';
 import { isNearCatcherGlove, matchesDistantPitcherRelease, PitcherExclusionSnapshot, PoseKeypoints, PoseReleaseEvent } from './pitcherPoseGate';
 
 export interface MotionFrame {
@@ -176,6 +177,146 @@ export function extractFlyingBallTrackFromFrames(
   differenceIntervalMs = 31.25,
   onAlternatives?: (tracks: BallDetection[][]) => void,
 ): BallDetection[] {
+  const primary = runTemporalBallisticPass(
+    frames,
+    procWidth,
+    procHeight,
+    origWidth,
+    origHeight,
+    region,
+    releaseEvents,
+    cameraAngle,
+    liveSamples,
+    differenceIntervalMs,
+    differenceIntervalMs > 50,
+    onAlternatives,
+  );
+  if (primary.length >= 6 || differenceIntervalMs > 45) {
+    return primary;
+  }
+
+  // 多尺度差分步长回退：主步长 (~31.25ms) 因高速长拖影首尾重叠自消而无完整轨道时，
+  // 尝试更大差分步长 (~60ms) 重新分离拖影核心
+  const fallbackAlts: BallDetection[][] = [];
+  const fallback = runTemporalBallisticPass(
+    frames,
+    procWidth,
+    procHeight,
+    origWidth,
+    origHeight,
+    region,
+    releaseEvents,
+    cameraAngle,
+    liveSamples,
+    60,
+    false,
+    onAlternatives ? (tracks) => fallbackAlts.push(...tracks) : undefined,
+  );
+  if (onAlternatives && fallbackAlts.length > 0) {
+    onAlternatives(fallbackAlts);
+  }
+  return fallback;
+}
+
+/** 合并同帧同极性沿指定轴（或运动方向）断裂的拖影碎片 */
+function mergeCollinearBlobs(
+  blobs: CandidateBlob[],
+  dirX?: number,
+  dirY?: number,
+  maxGap = 8,
+  maxDim = 48,
+  maxShortDim = 18,
+): CandidateBlob[] {
+  if (blobs.length <= 1) return blobs;
+  const hasDir = dirX !== undefined && dirY !== undefined && Math.hypot(dirX, dirY) > 1e-6;
+  const dirLen = hasDir ? Math.hypot(dirX!, dirY!) : 1;
+  const ux = hasDir ? dirX! / dirLen : 0;
+  const uy = hasDir ? dirY! / dirLen : 0;
+
+  const used = new Uint8Array(blobs.length);
+  const merged: CandidateBlob[] = [];
+
+  for (let i = 0; i < blobs.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    let cur = { ...blobs[i] };
+
+    // 迭代吸纳同极性共线近邻碎片
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (let j = 0; j < blobs.length; j++) {
+        if (used[j]) continue;
+        const other = blobs[j];
+        if (other.polarity !== cur.polarity) continue;
+
+        const dx = other.x - cur.x;
+        const dy = other.y - cur.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > maxGap + Math.max(cur.w, cur.h) + Math.max(other.w, other.h)) continue;
+
+        // 确定切线单位向量：优先使用运动方向，否则使用两碎片质心连线并校验各自边缘间距
+        let tx = ux;
+        let ty = uy;
+        if (!hasDir) {
+          if (dist < 1e-6) continue;
+          tx = dx / dist;
+          ty = dy / dist;
+        }
+        const perpDev = Math.abs(dx * -ty + dy * tx);
+        if (perpDev > 4) continue;
+
+        // 计算沿主轴边界间距（近似投影间隔）
+        const curHalfProj = 0.5 * (Math.abs(cur.w * tx) + Math.abs(cur.h * ty));
+        const otherHalfProj = 0.5 * (Math.abs(other.w * tx) + Math.abs(other.h * ty));
+        const alongDist = Math.abs(dx * tx + dy * ty);
+        const edgeGap = alongDist - curHalfProj - otherHalfProj;
+        if (edgeGap > maxGap) continue;
+
+        const x0 = Math.min(cur.x - cur.w / 2, other.x - other.w / 2);
+        const x1 = Math.max(cur.x + cur.w / 2, other.x + other.w / 2);
+        const y0 = Math.min(cur.y - cur.h / 2, other.y - other.h / 2);
+        const y1 = Math.max(cur.y + cur.h / 2, other.y + other.h / 2);
+        const nw = Math.max(1, x1 - x0);
+        const nh = Math.max(1, y1 - y0);
+        const nShort = Math.min(nw, nh);
+        const nLong = Math.max(nw, nh);
+        const nAspect = nLong / Math.max(1, nShort);
+        if (nAspect > 5.5 || nShort > maxShortDim || nLong > maxDim) continue;
+
+        const totalArea = cur.area + other.area;
+        cur = {
+          x: (cur.x * cur.area + other.x * other.area) / totalArea,
+          y: (cur.y * cur.area + other.y * other.area) / totalArea,
+          w: nw,
+          h: nh,
+          area: totalArea,
+          brightness: (cur.brightness * cur.area + other.brightness * other.area) / totalArea,
+          polarity: cur.polarity,
+        };
+        used[j] = 1;
+        grew = true;
+      }
+    }
+    merged.push(cur);
+  }
+  return merged;
+}
+
+function runTemporalBallisticPass(
+  frames: MotionFrame[],
+  procWidth: number,
+  procHeight: number,
+  origWidth: number,
+  origHeight: number,
+  region?: { x: number; y: number; width: number; height: number } | null,
+  releaseEvents?: PoseReleaseEvent[] | null,
+  cameraAngle: 'behind_pitcher' | 'behind_catcher' = 'behind_pitcher',
+  liveSamples?: BallDetection[],
+  differenceIntervalMs = 31.25,
+  focusedDepthOnly = false,
+  onAlternatives?: (tracks: BallDetection[][]) => void,
+): BallDetection[] {
   if (frames.length < 7 || procWidth < 32 || procHeight < 32) return [];
 
   // Estimate FPS & temporal stride (~33ms separation so 60/120fps balls don't self-overlap)
@@ -241,8 +382,10 @@ export function extractFlyingBallTrackFromFrames(
   const dimScale = Math.min(procWidth, procHeight) / 540;
   const largestLiveBall = liveSamples?.reduce((largest, sample) =>
     Math.max(largest, sample.width * toProcX, sample.height * toProcY), 0) ?? 0;
-  const maxDim = Math.max(16, Math.round(34 * dimScale), Math.min(76, Math.ceil(largestLiveBall * 1.3)));
-  const maxArea = Math.max(130, Math.round(420 * dimScale * dimScale), Math.round(largestLiveBall * largestLiveBall * 0.8));
+  const maxDim = Math.max(20, Math.round(48 * dimScale), Math.min(84, Math.ceil(largestLiveBall * 1.4)));
+  const maxRoundDim = Math.max(16, Math.round(34 * dimScale), Math.min(76, Math.ceil(largestLiveBall * 1.3)));
+  const maxStreakShortDim = Math.max(10, Math.round(18 * dimScale), Math.min(48, Math.ceil(largestLiveBall * 1.2)));
+  const maxArea = Math.max(180, Math.round(520 * dimScale * dimScale), Math.round(largestLiveBall * largestLiveBall * 0.9));
 
   const totalPixels = procWidth * procHeight;
   const changed = new Int32Array(totalPixels);
@@ -383,9 +526,11 @@ export function extractFlyingBallTrackFromFrames(
 
         const bw = bx1 - bx0 + 1;
         const bh = by1 - by0 + 1;
-        if (area < 2 || area > maxArea || Math.max(bw, bh) > maxDim) continue;
-        const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
-        if (aspect > 3.6) continue;
+        const shortSidePx = Math.min(bw, bh);
+        const longSidePx = Math.max(bw, bh);
+        const aspect = longSidePx / Math.max(1, shortSidePx);
+        const shortLimit = aspect > 2.4 ? maxStreakShortDim : maxRoundDim;
+        if (area < 2 || area > maxArea || longSidePx > maxDim || shortSidePx > shortLimit || aspect > 5.5) continue;
 
         const cx = sumX / area;
         const cy = sumY / area;
@@ -432,18 +577,165 @@ export function extractFlyingBallTrackFromFrames(
           blobs.push(...blobsA2.slice(0, rem));
         }
       }
-      if (blobs.length > 0) {
-        candsByIdx.push({ frameIdx: i, timestampMs: ts, blobs });
+      const mergedBlobs = mergeCollinearBlobs(blobs, undefined, undefined, 8, maxDim, maxStreakShortDim);
+      if (mergedBlobs.length > 0) {
+        candsByIdx.push({ frameIdx: i, timestampMs: ts, blobs: mergedBlobs });
       }
     }
   }
 
-  if (candsByIdx.length < 6) return [];
+  if (candsByIdx.length < 5) return [];
 
-  // Perspective-aware ballistic linking
+  // 透视自适应弹道关联（按真实帧率缩放单帧最小步长，兼容 60/120fps 高速采样）
   const maxStepBase = Math.max(36, procWidth * 0.16);
-  const minStepBase = Math.max(1.0, procWidth * 0.0020);
+  const minStepBase = Math.max(0.45, Math.max(1.0, procWidth * 0.0020) * Math.min(1, 30 / estFps));
   const maxGapFrames = Math.max(3, Math.round(estFps * 0.105));
+  const seedSearchEntries = Math.max(4, Math.round(estFps * 0.09));
+
+  /**
+   * 中间模糊帧低对比度局部补采：
+   * 当已建立 >= 2 帧速度向量且下一帧在预测半径 tol 内无 >= 14 候选时，
+   * 在预测窗 pred ± max(12, spd * 0.6) 内以低对比度门限提取同极性模糊拖影并按运动方向合并碎片。
+   */
+  const recoverLowContrastBlurAtFrame = (
+    fIdx: number,
+    predX: number,
+    predY: number,
+    predVx: number,
+    predVy: number,
+    predSpd: number,
+    polarity: 1 | -1,
+  ): CandidateBlob | null => {
+    if (fIdx - stride < 0 || fIdx + stride >= frames.length) return null;
+    const gPrev = frames[fIdx - stride].gray;
+    const gCurr = frames[fIdx].gray;
+    const gNext = frames[fIdx + stride].gray;
+    if (!isCameraSteady(gPrev, gCurr, gNext, procWidth, procHeight)) return null;
+
+    const halfWin = Math.round(Math.max(12, Math.min(44, predSpd * 0.6 + 6)));
+    const wx0 = Math.max(minX, Math.round(predX - halfWin));
+    const wx1 = Math.min(maxX - 1, Math.round(predX + halfWin));
+    const wy0 = Math.max(minY, Math.round(predY - halfWin));
+    const wy1 = Math.min(maxY - 1, Math.round(predY + halfWin));
+    if (wx1 <= wx0 || wy1 <= wy0) return null;
+
+    const wWidth = wx1 - wx0 + 1;
+    const wHeight = wy1 - wy0 + 1;
+    const localMask = new Uint8Array(wWidth * wHeight);
+    let hitTotal = 0;
+    for (let y = wy0; y <= wy1; y++) {
+      const row = y * procWidth;
+      const lRow = (y - wy0) * wWidth;
+      for (let x = wx0; x <= wx1; x++) {
+        const idx = row + x;
+        const c = gCurr[idx];
+        const d1 = c - gPrev[idx];
+        const d2 = c - gNext[idx];
+        const hit =
+          polarity === 1
+            ? c >= 78 && d1 >= 9 && d2 >= 9
+            : gPrev[idx] >= 150 && gNext[idx] >= 150 && d1 <= -12 && d2 <= -12;
+        if (hit) {
+          localMask[lRow + (x - wx0)] = 1;
+          hitTotal++;
+        }
+      }
+    }
+    if (hitTotal < 2 || hitTotal > maxArea * 2) return null;
+
+    const localQueue = new Int32Array(wWidth * wHeight);
+    const frags: CandidateBlob[] = [];
+    for (let ly = 0; ly < wHeight; ly++) {
+      for (let lx = 0; lx < wWidth; lx++) {
+        const startPos = ly * wWidth + lx;
+        if (!localMask[startPos]) continue;
+        localMask[startPos] = 0;
+        let qHead = 0;
+        let qTail = 0;
+        localQueue[qTail++] = startPos;
+        let area = 0, sx = 0, sy = 0, sb = 0;
+        let bx0 = wx0 + lx, bx1 = bx0, by0 = wy0 + ly, by1 = by0;
+        while (qHead < qTail) {
+          const curP = localQueue[qHead++];
+          const cyLocal = Math.floor(curP / wWidth);
+          const cxLocal = curP - cyLocal * wWidth;
+          const gx = wx0 + cxLocal;
+          const gy = wy0 + cyLocal;
+          area++;
+          sx += gx;
+          sy += gy;
+          sb += gCurr[gy * procWidth + gx];
+          if (gx < bx0) bx0 = gx;
+          if (gx > bx1) bx1 = gx;
+          if (gy < by0) by0 = gy;
+          if (gy > by1) by1 = gy;
+          if (cxLocal > 0 && localMask[curP - 1]) {
+            localMask[curP - 1] = 0;
+            localQueue[qTail++] = curP - 1;
+          }
+          if (cxLocal + 1 < wWidth && localMask[curP + 1]) {
+            localMask[curP + 1] = 0;
+            localQueue[qTail++] = curP + 1;
+          }
+          if (cyLocal > 0 && localMask[curP - wWidth]) {
+            localMask[curP - wWidth] = 0;
+            localQueue[qTail++] = curP - wWidth;
+          }
+          if (cyLocal + 1 < wHeight && localMask[curP + wWidth]) {
+            localMask[curP + wWidth] = 0;
+            localQueue[qTail++] = curP + wWidth;
+          }
+        }
+        const bw = bx1 - bx0 + 1;
+        const bh = by1 - by0 + 1;
+        const sSide = Math.min(bw, bh);
+        const lSide = Math.max(bw, bh);
+        const lAspect = lSide / Math.max(1, sSide);
+        const sLimit = lAspect > 2.4 ? maxStreakShortDim : maxRoundDim;
+        if (area >= 2 && area <= maxArea && sSide <= sLimit && lSide <= maxDim && lAspect <= 5.5) {
+          frags.push({ x: sx / area, y: sy / area, w: bw, h: bh, area, brightness: sb / area, polarity });
+        }
+      }
+    }
+    if (frags.length === 0) return null;
+
+    const mergedFrags = mergeCollinearBlobs(
+      frags,
+      predVx,
+      predVy,
+      Math.max(8, predSpd * 0.5),
+      maxDim,
+      maxStreakShortDim,
+    );
+
+    const excl = frames[fIdx].exclusion;
+    const bodyBox = excl?.bodyBox
+      ? {
+          x0: excl.bodyBox.x0 * toProcX,
+          y0: excl.bodyBox.y0 * toProcY,
+          x1: excl.bodyBox.x1 * toProcX,
+          y1: excl.bodyBox.y1 * toProcY,
+        }
+      : null;
+    const wrist = excl?.throwingWrist
+      ? { x: excl.throwingWrist.x * toProcX, y: excl.throwingWrist.y * toProcY, torso: excl.throwingWrist.torso * toProcY }
+      : null;
+
+    let bestFrag: CandidateBlob | null = null;
+    let bestFragErr = Infinity;
+    for (const frag of mergedFrags) {
+      if (!approaching && bodyBox && frag.x >= bodyBox.x0 && frag.x <= bodyBox.x1 && frag.y >= bodyBox.y0 && frag.y <= bodyBox.y1) {
+        const nearWrist = wrist && Math.hypot(frag.x - wrist.x, frag.y - wrist.y) <= wrist.torso * 0.45;
+        if (!nearWrist) continue;
+      }
+      const err = Math.hypot(frag.x - predX, frag.y - predY);
+      if (err <= Math.max(12, predSpd * 0.6) && err < bestFragErr) {
+        bestFragErr = err;
+        bestFrag = frag;
+      }
+    }
+    return bestFrag;
+  };
 
   let bestTrack: TrackNode[] = [];
   let bestScore = -1;
@@ -473,7 +765,7 @@ export function extractFlyingBallTrackFromFrames(
       const head = distantPitcher?.headPoint;
       if (head && Math.hypot(b0.x / toProcX - head.x, b0.y / toProcY - head.y) <= head.torso * 0.3) continue;
       const seeds: Array<{ entryIdx: number; dist: number; blob: CandidateBlob }> = [];
-      for (let b = a + 1; b < Math.min(candsByIdx.length, a + 4); b++) {
+      for (let b = a + 1; b < Math.min(candsByIdx.length, a + seedSearchEntries); b++) {
         const entryB = candsByIdx[b];
         const df = entryB.frameIdx - startEntry.frameIdx;
         if (df <= 0 || df > maxGapFrames) continue;
@@ -500,8 +792,63 @@ export function extractFlyingBallTrackFromFrames(
         let prevSpeed = Math.hypot(vx, vy);
         let speedRatio = approaching ? 1.08 : 0.85;
 
+        let consecutiveLowContrast = 0;
+        let lowContrastCount = 0;
+        const lowContrastIndices = new Set<number>();
+
+        const tryExtendWithLowContrast = (targetIdx: number): boolean => {
+          if (consecutiveLowContrast >= 2 || track.length < 2) return false;
+          if (targetIdx < stride || targetIdx >= frames.length - stride) return false;
+          const last = track[track.length - 1];
+          const df = targetIdx - last.frameIdx;
+          if (df <= 0 || df > maxGapFrames) return false;
+          if (frames[targetIdx].timestampMs - startEntry.timestampMs > 920) return false;
+          const predVx = vx * speedRatio;
+          const predVy = vy * speedRatio;
+          const predX = last.blob.x + predVx * df;
+          const predY = last.blob.y + predVy * df;
+          const predSpd = Math.hypot(predVx, predVy);
+          const recovered = recoverLowContrastBlurAtFrame(
+            targetIdx,
+            predX,
+            predY,
+            predVx,
+            predVy,
+            predSpd * df,
+            b0.polarity,
+          );
+          if (!recovered) return false;
+          const dx = recovered.x - last.blob.x;
+          const dy = recovered.y - last.blob.y;
+          const stepD = Math.hypot(dx, dy);
+          const vNorm = Math.hypot(vx, vy) + 1e-6;
+          const cosSim = (dx * vx + dy * vy) / (stepD * vNorm + 1e-6);
+          if (stepD < minStepBase * 0.55 * df || stepD > maxStepBase * df || cosSim < 0.65) return false;
+          const newVx = dx / df;
+          const newVy = dy / df;
+          const newSpd = Math.hypot(newVx, newVy);
+          if (prevSpeed > 1.3) {
+            const instRatio = Math.max(0.55, Math.min(approaching ? 1.6 : 1.35, newSpd / prevSpeed));
+            speedRatio = 0.5 * speedRatio + 0.5 * instRatio;
+          }
+          vx = newVx;
+          vy = newVy;
+          prevSpeed = newSpd;
+          lowContrastIndices.add(track.length);
+          track.push({ frameIdx: targetIdx, timestampMs: frames[targetIdx].timestampMs, blob: recovered });
+          consecutiveLowContrast++;
+          lowContrastCount++;
+          return true;
+        };
+
         for (let c = seed.entryIdx + 1; c < candsByIdx.length; c++) {
           const entryC = candsByIdx[c];
+          // 若两高对比帧之间存在被跳过的中间帧，尝试低对比度局部补采以接通极速模糊帧
+          while (track[track.length - 1].frameIdx + 1 < entryC.frameIdx) {
+            const missIdx = track[track.length - 1].frameIdx + 1;
+            if (!tryExtendWithLowContrast(missIdx)) break;
+          }
+
           const last = track[track.length - 1];
           const df = entryC.frameIdx - last.frameIdx;
           if (df > maxGapFrames) break;
@@ -514,11 +861,21 @@ export function extractFlyingBallTrackFromFrames(
           const predSpd = Math.hypot(predVx, predVy);
           const tol = Math.max(6.5, Math.min(24, predSpd * df * 0.55 + 4.5));
 
+          // 沿当前运动方向合并同帧同极性断裂碎片（间距 <= max(8, spd * 0.5)，垂直偏差 <= 4px）
+          const orientedBlobs = mergeCollinearBlobs(
+            entryC.blobs,
+            predVx,
+            predVy,
+            Math.max(8, predSpd * 0.5),
+            maxDim,
+            maxStreakShortDim,
+          );
+
           let bestCand: CandidateBlob | null = null;
           let bestErr = 1e9;
           const vNorm = Math.hypot(vx, vy) + 1e-6;
 
-          for (const cand of entryC.blobs) {
+          for (const cand of orientedBlobs) {
             if (cand.polarity !== b0.polarity) continue;
             const dx = cand.x - last.blob.x;
             const dy = cand.y - last.blob.y;
@@ -554,11 +911,21 @@ export function extractFlyingBallTrackFromFrames(
             vx = newVx;
             vy = newVy;
             prevSpeed = newSpd;
+            consecutiveLowContrast = 0;
             track.push({ frameIdx: entryC.frameIdx, timestampMs: entryC.timestampMs, blob: bestCand });
+          } else {
+            // 下一帧虽有其他背景块但预测半径 tol 内无 >= 14 候选时，于本帧执行低对比度局部补采
+            tryExtendWithLowContrast(entryC.frameIdx);
           }
         }
 
-        if (track.length < 6) continue;
+        // 尾部若紧接着有低对比度模糊帧（如临近进手套），尝试再补采最多 1-2 帧
+        while (track.length >= 4 && consecutiveLowContrast < 2) {
+          const nextIdx = track[track.length - 1].frameIdx + 1;
+          if (!tryExtendWithLowContrast(nextIdx)) break;
+        }
+
+        if (track.length < 6 || track.length - lowContrastCount < 4) continue;
 
         // Trim post-catch stagnation / reversal tail
         const coreA = Math.floor(track.length / 6);
@@ -628,8 +995,13 @@ export function extractFlyingBallTrackFromFrames(
           trimmed[trimmed.length - 1].blob.x - trimmed[0].blob.x,
           trimmed[trimmed.length - 1].blob.y - trimmed[0].blob.y,
         );
-        const earlySzs = trimmed.slice(0, Math.min(3, trimmed.length)).map((n) => Math.max(n.blob.w, n.blob.h));
-        const lateSzs = trimmed.slice(Math.max(0, trimmed.length - 3)).map((n) => Math.max(n.blob.w, n.blob.h));
+        const szWin = Math.min(trimmed.length, Math.max(3, Math.round(estFps / 10)));
+        const earlySzs = trimmed
+          .slice(0, szWin)
+          .map((n) => equivalentBallDiameter(n.blob.w, n.blob.h));
+        const lateSzs = trimmed
+          .slice(Math.max(0, trimmed.length - szWin))
+          .map((n) => equivalentBallDiameter(n.blob.w, n.blob.h));
         const startSz = Math.max(...earlySzs);
         const endSz = Math.min(...lateSzs);
         const sizeRatio = Math.max(startSz / Math.max(1, endSz), Math.max(...lateSzs) / Math.max(1, Math.min(...earlySzs)));
@@ -637,7 +1009,7 @@ export function extractFlyingBallTrackFromFrames(
         const lateAverage = lateSzs.reduce((sum, size) => sum + size, 0) / lateSzs.length;
         if (approaching && (lateAverage < earlyAverage * 1.12 ||
             !hasApproachingPerspective(trimmed.map(({ blob, timestampMs }) => ({
-              x: blob.x, y: blob.y, size: Math.max(blob.w, blob.h), timestampMs,
+              x: blob.x, y: blob.y, size: equivalentBallDiameter(blob.w, blob.h), timestampMs,
             }))))) continue;
         const minSpan = sizeRatio >= 1.45 && trimmed.length >= 8 ? procWidth * 0.022 : procWidth * 0.055;
         if (dtMs < 300 || dtMs > 900 || span < minSpan) continue;
@@ -646,11 +1018,19 @@ export function extractFlyingBallTrackFromFrames(
         const end = trimmed[trimmed.length - 1];
         const endExcl = frames[end.frameIdx]?.exclusion;
         const endNode = end.blob;
-        if (hasReceptionPoses && ![-3, -2, -1, 0, 1, 2].some((frameOffset) => {
-          const frame = frames[end.frameIdx + frameOffset];
-          return frame?.catcherPose && Math.abs(frame.timestampMs - end.timestampMs) <= 105 &&
-            isNearCatcherGlove(frame.catcherPose, endNode.x / toProcX, endNode.y / toProcY, origHeight);
-        })) continue;
+        const receptionFrameSpan = Math.max(3, Math.round(estFps * 0.09));
+        let foundReception = !hasReceptionPoses;
+        if (hasReceptionPoses) {
+          for (let offset = -receptionFrameSpan; offset <= receptionFrameSpan; offset++) {
+            const frame = frames[end.frameIdx + offset];
+            if (frame?.catcherPose && Math.abs(frame.timestampMs - end.timestampMs) <= 105 &&
+                isNearCatcherGlove(frame.catcherPose, endNode.x / toProcX, endNode.y / toProcY, origHeight)) {
+              foundReception = true;
+              break;
+            }
+          }
+        }
+        if (!foundReception) continue;
         if (endExcl?.bodyBox) {
           const bb = endExcl.bodyBox;
           const bx0 = bb.x0 * toProcX;
@@ -675,7 +1055,7 @@ export function extractFlyingBallTrackFromFrames(
         // Require sustained shrinkage and retain the body and curvature checks.
         const upwardRise = trimmed[0].blob.y - trimmed[trimmed.length - 1].blob.y;
         const horizSpan = Math.abs(trimmed[trimmed.length - 1].blob.x - trimmed[0].blob.x);
-        const focusedDepthSearch = differenceIntervalMs > 50 && cameraAngle === 'behind_pitcher';
+        const focusedDepthSearch = focusedDepthOnly && cameraAngle === 'behind_pitcher';
         if (focusedDepthSearch) {
           const recedingBall = trimmed.length >= 10 && earlyAverage >= lateAverage * 1.45 &&
             Math.min(...earlySzs) > Math.max(...lateSzs);
@@ -794,8 +1174,8 @@ export function extractFlyingBallTrackFromFrames(
         const dotBack = (firstNode.blob.x - nx) * vx0 + (firstNode.blob.y - ny) * vy0;
         const stepBack = Math.hypot(firstNode.blob.x - nx, firstNode.blob.y - ny);
         const newSpanMs = extTrack[extTrack.length - 1].timestampMs - frames[fPrev].timestampMs;
-        const firstSize = Math.max(firstNode.blob.w, firstNode.blob.h);
-        const recoveredSize = Math.max(nbw, nbh);
+        const firstSize = equivalentBallDiameter(firstNode.blob.w, firstNode.blob.h);
+        const recoveredSize = equivalentBallDiameter(nbw, nbh);
         const sizePlausible = approaching
           ? recoveredSize <= firstSize * 1.15 + 1
           : recoveredSize >= firstSize * 0.7;
@@ -870,7 +1250,8 @@ export function extractFlyingBallTrackFromFrames(
         const stepX = (lastNode.blob.x - prevNode.blob.x) / dfLast;
         const stepY = (lastNode.blob.y - prevNode.blob.y) / dfLast;
         const dotFwd = (nx - lastNode.blob.x) * stepX + (ny - lastNode.blob.y) * stepY;
-        const notGloveRecoil = Math.max(nbw, nbh) <= Math.max(lastNode.blob.w, lastNode.blob.h) * 1.8 + 2;
+        const notGloveRecoil =
+          equivalentBallDiameter(nbw, nbh) <= equivalentBallDiameter(lastNode.blob.w, lastNode.blob.h) * 1.8 + 2;
         if (dotFwd > 0 && notGloveRecoil &&
             Math.hypot(nx - predNx, ny - predNy) <= (recoverDroppedArrival ? 5.5 : 7.5)) {
           extTrack.push({

@@ -72,6 +72,7 @@ export function App() {
   const workerRef = useRef<Worker | null>(null);
   const poseWorkerRef = useRef<Worker | null>(null);
   const poseReadyRef = useRef<boolean>(false);
+  const [isPoseReady, setIsPoseReady] = useState<boolean>(false);
   const poseBusyRef = useRef<boolean>(false);
   const isBusyRef = useRef<boolean>(false);
   const scanRequestRef = useRef(0);
@@ -214,11 +215,13 @@ export function App() {
     });
     poseWorkerRef.current = poseWorker;
     poseReadyRef.current = false;
+    setIsPoseReady(false);
     poseBusyRef.current = false;
     poseWorker.onmessage = (ev: MessageEvent<{ type: string; timestampMs?: number; pose?: Array<[number, number, number]> | null }>) => {
       const m = ev.data;
       if (m.type === 'READY') {
         poseReadyRef.current = true;
+        setIsPoseReady(true);
       } else if (m.type === 'POSE_RESULT') {
         if (typeof m.timestampMs !== 'number') return;
         if (m.timestampMs < 0) {
@@ -241,13 +244,24 @@ export function App() {
       worker.terminate();
       for (const resolve of scanRequestsRef.current.values()) resolve([]);
       workerRef.current = null;
+      isBusyRef.current = false;
       poseWorker.terminate();
       for (const resolve of poseScanRequestsRef.current.values()) resolve(null);
       poseWorkerRef.current = null;
       poseReadyRef.current = false;
+      setIsPoseReady(false);
       poseBusyRef.current = false;
     };
   }, [modelUrl, actionModelUrl, poseModelUrl]);
+
+  // 切換導覽分頁（卸載/重入相機元件）或切換拍攝視角時，清除殘留忙碌狀態與骨架閘門
+  useEffect(() => {
+    isBusyRef.current = false;
+    poseBusyRef.current = false;
+    poseGateRef.current.reset();
+    lastPoseRequestTsRef.current = -1_000_000;
+    lastPoseIngestTsRef.current = -1;
+  }, [navTab, cameraAngle]);
 
   const handleFrame = useCallback(
     (
@@ -298,13 +312,19 @@ export function App() {
       const w = workerRef.current;
       if (!w) {
         bitmap.close();
+        isBusyRef.current = false;
         return Promise.resolve([]);
       }
       return new Promise<BallDetection[]>((resolve) => {
         const request = --scanRequestRef.current;
+        let settled = false;
         const finish = (detections: BallDetection[]) => {
+          if (settled) return;
+          settled = true;
           window.clearTimeout(timeout);
           scanRequestsRef.current.delete(request);
+          // 確保無論正常回應、5000ms 超時或例外中斷皆歸零忙碌旗標，避免切回追蹤頁永久鎖死
+          isBusyRef.current = false;
           resolve(detections.map((det) => ({ ...det, timestampMs })));
         };
         const timeout = window.setTimeout(() => finish([]), 5000);
@@ -325,7 +345,6 @@ export function App() {
           );
         } catch {
           bitmap.close();
-          isBusyRef.current = false;
           finish([]);
         }
       });
@@ -533,6 +552,7 @@ export function App() {
             distanceMeters={distanceMeters}
             onDistanceChange={setDistanceMeters}
             isWorkerReady={workerStatus === 'ready'}
+            isPoseReady={isPoseReady}
             workerError={workerError}
             isBusyRef={isBusyRef}
             latestBall={latestBall}

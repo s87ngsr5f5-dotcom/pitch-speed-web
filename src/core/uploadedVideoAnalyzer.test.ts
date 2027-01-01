@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { fallbackFrameTimes, persistentBackgroundBins, pickPitchScanWindows } from './uploadedVideoAnalyzer';
+import {
+  SteadyActivityProfiler,
+  computeTemporalHalfFramePadMs,
+  detectFpsFromMediaTimes,
+  fallbackFrameTimes,
+  persistentBackgroundBins,
+  pickPitchScanWindows,
+  probeFpsWithSampler,
+} from './uploadedVideoAnalyzer';
 
 describe('pickPitchScanWindows', () => {
   it('locks onto steady pitching motion burst in a 9.8s video while ignoring idle start and tripod pan end', () => {
@@ -58,5 +66,59 @@ describe('fallbackFrameTimes', () => {
   });
   it('retains ordinary 36 Hz seek jitter correction', () => {
     expect(fallbackFrameTimes([0, 28, 56, 83, 111, 167])[4]).toBe(133.47);
+  });
+
+  it('normalizes 60fps and 120fps seek jitter periods', () => {
+    const times60 = Array.from({ length: 10 }, (_, i) => Number((i * 16.683 + (i % 2 ? 0.5 : -0.4)).toFixed(2)));
+    expect(fallbackFrameTimes(times60)[4]).toBeCloseTo(4 * 16.683 + times60[0], 1);
+
+    const times120 = Array.from({ length: 10 }, (_, i) => Number((i * 8.342 + (i % 2 ? 0.3 : -0.2)).toFixed(2)));
+    expect(fallbackFrameTimes(times120)[4]).toBeCloseTo(4 * 8.342 + times120[0], 1);
+  });
+});
+
+describe('FPS probing & dynamic temporal half-frame padding', () => {
+  it('detects 30fps, 60fps, and 120fps from presentation mediaTime sequences', () => {
+    expect(detectFpsFromMediaTimes([0, 0.033, 0.066])).toBeNull();
+    expect(detectFpsFromMediaTimes(Array.from({ length: 8 }, (_, i) => i / 30))).toBe(30);
+    expect(detectFpsFromMediaTimes(Array.from({ length: 8 }, (_, i) => i / 60))).toBe(60);
+    expect(detectFpsFromMediaTimes(Array.from({ length: 8 }, (_, i) => i / 120))).toBe(120);
+
+    const profiler = new SteadyActivityProfiler();
+    for (let i = 0; i < 10; i++) profiler.recordMediaTime(i / 60);
+    expect(profiler.getObservedFps()).toBe(60);
+  });
+
+  it('computes dynamic temporal half-frame pad for 30fps, 60fps, and 120fps tracks', () => {
+    const mkTrack = (dtMs: number) =>
+      Array.from({ length: 10 }, (_, i) => ({ timestampMs: i * dtMs }));
+    expect(computeTemporalHalfFramePadMs(mkTrack(33.33))).toBeCloseTo(16.67, 1);
+    expect(computeTemporalHalfFramePadMs(mkTrack(16.67))).toBeCloseTo(8.34, 1);
+    expect(computeTemporalHalfFramePadMs(mkTrack(8.33))).toBeCloseTo(4.17, 1);
+  });
+
+  it('accurately probes 30fps, 50fps, 60fps, and 120fps via two-stage micro-step sampler', async () => {
+    const makeDiscreteVideoSampler = (fps: number) => {
+      let calls = 0;
+      const sampler = async (timeSec: number) => {
+        calls++;
+        return Math.floor((timeSec + 1e-9) * fps) / fps;
+      };
+      return { sampler, getCalls: () => calls };
+    };
+
+    const s30 = makeDiscreteVideoSampler(30);
+    expect(await probeFpsWithSampler(0.5, 4.0, s30.sampler)).toBe(30);
+    // 30fps 在第一阶段 8 步即可提前终止，不浪费二阶段 seek
+    expect(s30.getCalls()).toBe(8);
+
+    const s50 = makeDiscreteVideoSampler(50);
+    expect(await probeFpsWithSampler(0.5, 4.0, s50.sampler)).toBe(50);
+
+    const s60 = makeDiscreteVideoSampler(60);
+    expect(await probeFpsWithSampler(0.5, 4.0, s60.sampler)).toBe(60);
+
+    const s120 = makeDiscreteVideoSampler(120);
+    expect(await probeFpsWithSampler(0.5, 4.0, s120.sampler)).toBe(120);
   });
 });

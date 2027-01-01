@@ -133,6 +133,11 @@ def filter_dominant_releases(release_events: Optional[Sequence[Any]], fps: float
     return kept or strong
 
 
+def _equiv_diameter(w: float, h: float) -> float:
+    """計算等效直徑 sqrt(w * h)，避免高速運動模糊單軸拉長干擾透視尺寸比例。"""
+    return math.sqrt(max(1.0, float(w) * float(h)))
+
+
 def _has_approaching_perspective(track) -> bool:
     third = len(track) // 3
     if third < 2:
@@ -140,7 +145,7 @@ def _has_approaching_perspective(track) -> bool:
     early, middle, late = track[:third], track[third:-third], track[-third:]
 
     def median_size(part):
-        sizes = sorted(max(node.w, node.h) for _, _, node in part)
+        sizes = sorted(_equiv_diameter(node.w, node.h) for _, _, node in part)
         return sizes[len(sizes) // 2]
 
     def rate(part):
@@ -168,11 +173,122 @@ def extract_temporal_ball_tracks(
     difference_interval_ms: float = 31.25,
     frame_timestamps_ms: Optional[Sequence[float]] = None,
 ) -> List[List[TemporalDetection]]:
-    """
-    Extract verified flying-baseball tracks from BGR video frames using
-    camera-pan-safe, pose-gated 3-frame temporal difference + perspective ballistic linking.
-    Returns a list of tracks (each sorted chronologically) in original frame pixel coordinates.
-    """
+    # 若預設主步長 (~31ms) 因高速長拖影首尾自消或環境干擾未能檢出，自動以大步長 (~58ms) 重試一次
+    tracks = _extract_temporal_tracks_pass(
+        frames=frames,
+        fps=fps,
+        pose_states=pose_states,
+        release_events=release_events,
+        allowed_frames=allowed_frames,
+        target_short_side=target_short_side,
+        camera_angle=camera_angle,
+        reception_check=reception_check,
+        horizontal_bounds=horizontal_bounds,
+        difference_interval_ms=difference_interval_ms,
+        frame_timestamps_ms=frame_timestamps_ms,
+    )
+    if not tracks and horizontal_bounds is None and difference_interval_ms < 50.0:
+        tracks = _extract_temporal_tracks_pass(
+            frames=frames,
+            fps=fps,
+            pose_states=pose_states,
+            release_events=release_events,
+            allowed_frames=allowed_frames,
+            target_short_side=target_short_side,
+            camera_angle=camera_angle,
+            reception_check=reception_check,
+            horizontal_bounds=horizontal_bounds,
+            difference_interval_ms=58.0,
+            frame_timestamps_ms=frame_timestamps_ms,
+        )
+    return tracks
+
+
+def _merge_collinear_fragments(
+    blobs: List[TemporalBlob],
+    ux: float,
+    uy: float,
+    pred_spd: float,
+    max_dim: int,
+    max_short_axis: int,
+) -> List[TemporalBlob]:
+    """沿運動方向合併同極性斷裂拖影碎片（間距 <= max(8, spd*0.5) 且垂直切線偏差 <= 4px）。"""
+    if len(blobs) <= 1:
+        return blobs
+    along_limit = max(8.0, pred_spd * 0.5)
+    perp_limit = 4.0
+    used = [False] * len(blobs)
+    merged: List[TemporalBlob] = []
+    for i, base in enumerate(blobs):
+        if used[i]:
+            continue
+        used[i] = True
+        group = [base]
+        changed = True
+        while changed:
+            changed = False
+            gx0 = min(b.x - b.w * 0.5 for b in group)
+            gx1 = max(b.x + b.w * 0.5 for b in group)
+            gy0 = min(b.y - b.h * 0.5 for b in group)
+            gy1 = max(b.y + b.h * 0.5 for b in group)
+            gcx = (gx0 + gx1) * 0.5
+            gcy = (gy0 + gy1) * 0.5
+            for j, cand in enumerate(blobs):
+                if used[j] or cand.polarity != base.polarity:
+                    continue
+                dx = cand.x - gcx
+                dy = cand.y - gcy
+                # 計算邊界到邊界的大致沿軸距離與垂直偏差
+                along_proj = dx * ux + dy * uy
+                perp_dist = abs(-dx * uy + dy * ux)
+                gap_along = max(0.0, abs(along_proj) - (max(gx1 - gx0, gy1 - gy0) + max(cand.w, cand.h)) * 0.5)
+                if gap_along <= along_limit and perp_dist <= perp_limit:
+                    nx0 = min(gx0, cand.x - cand.w * 0.5)
+                    nx1 = max(gx1, cand.x + cand.w * 0.5)
+                    ny0 = min(gy0, cand.y - cand.h * 0.5)
+                    ny1 = max(gy1, cand.y + cand.h * 0.5)
+                    nw, nh = nx1 - nx0, ny1 - ny0
+                    aspect = max(nw, nh) / max(1.0, min(nw, nh))
+                    if max(nw, nh) <= max_dim and min(nw, nh) <= max_short_axis and aspect <= 5.5:
+                        group.append(cand)
+                        used[j] = True
+                        changed = True
+        if len(group) == 1:
+            merged.append(base)
+        else:
+            x0 = min(b.x - b.w * 0.5 for b in group)
+            x1 = max(b.x + b.w * 0.5 for b in group)
+            y0 = min(b.y - b.h * 0.5 for b in group)
+            y1 = max(b.y + b.h * 0.5 for b in group)
+            total_area = sum(b.area for b in group)
+            avg_br = sum(b.brightness * b.area for b in group) / max(1.0, total_area)
+            merged.append(
+                TemporalBlob(
+                    x=(x0 + x1) * 0.5,
+                    y=(y0 + y1) * 0.5,
+                    w=max(1.0, x1 - x0),
+                    h=max(1.0, y1 - y0),
+                    area=total_area,
+                    brightness=avg_br,
+                    polarity=base.polarity,
+                )
+            )
+    return merged
+
+
+def _extract_temporal_tracks_pass(
+    frames: List[np.ndarray],
+    fps: float,
+    pose_states: Optional[Sequence[Any]] = None,
+    release_events: Optional[Sequence[Any]] = None,
+    allowed_frames: Optional[set[int]] = None,
+    target_short_side: int = 540,
+    camera_angle: str = 'behind_pitcher',
+    reception_check: Optional[Callable[[int, float, float], bool]] = None,
+    horizontal_bounds: Optional[Tuple[float, float]] = None,
+    difference_interval_ms: float = 31.25,
+    frame_timestamps_ms: Optional[Sequence[float]] = None,
+) -> List[List[TemporalDetection]]:
     if len(frames) < 7:
         return []
 
@@ -219,12 +335,20 @@ def extract_temporal_ball_tracks(
         needed.add(i + stride)
 
     grays: dict[int, np.ndarray] = {}
-    for i in sorted(needed):
-        if 0 <= i < len(frames):
-            fr = frames[i]
+
+    def _ensure_gray(idx: int) -> Optional[np.ndarray]:
+        if idx in grays:
+            return grays[idx]
+        if 0 <= idx < len(frames):
+            fr = frames[idx]
             if scale < 0.999:
                 fr = cv2.resize(fr, (proc_w, proc_h), interpolation=cv2.INTER_AREA)
-            grays[i] = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.int16)
+            grays[idx] = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY).astype(np.int16)
+            return grays[idx]
+        return None
+
+    for i in sorted(needed):
+        _ensure_gray(i)
 
     # Vertical search bounds (exclude extreme top status bar & bottom UI/shoes)
     y_min = int(proc_h * 0.06)
@@ -233,10 +357,11 @@ def extract_temporal_ball_tracks(
     x_min = int(proc_w * left)
     x_max = int(proc_w * right)
 
-    # Adaptive blob size limits based on processing resolution (allows motion-blurred fastball right at release)
+    # 自適應連通域尺度上限（放寬長寬比至 5.5 與短軸厚度上限，保留高速模糊拉長拖影）
     dim_scale = min(proc_w, proc_h) / 540.0
-    max_dim = max(16, int(round(34 * dim_scale)))
-    max_area = max(130, int(round(420 * dim_scale * dim_scale)))
+    max_dim = max(20, int(round(48 * dim_scale)))
+    max_short_axis = max(10, int(round(18 * dim_scale)))
+    max_area = max(160, int(round(560 * dim_scale * dim_scale)))
 
     cands_by_frame: List[Tuple[int, float, List[TemporalBlob]]] = []
 
@@ -282,10 +407,10 @@ def extract_temporal_ball_tracks(
                 bh = int(stats[k, cv2.CC_STAT_HEIGHT])
                 if area < 2 or area > max_area:
                     continue
-                if max(bw, bh) > max_dim:
+                if max(bw, bh) > max_dim or min(bw, bh) > max_short_axis:
                     continue
                 aspect = max(bw, bh) / max(1.0, float(min(bw, bh)))
-                if aspect > 3.6:
+                if aspect > 5.5:
                     continue
                 cx = float(centroids[k][0]) + x_min
                 cy = float(centroids[k][1]) + y_min
@@ -396,6 +521,85 @@ def extract_temporal_ball_tracks(
                 prev_speed = math.hypot(vx, vy)
                 speed_ratio = 1.08 if approaching else 0.85
 
+                def _recover_low_contrast_blob(
+                    f_target: int,
+                    px: float,
+                    py: float,
+                    ux_dir: float,
+                    uy_dir: float,
+                    spd_val: float,
+                    pol_target: int,
+                    ref_b: TemporalBlob,
+                    df_step: int,
+                ) -> Optional[TemporalBlob]:
+                    """針對高速運動模糊中間幀進行局部低對比度補采，並沿運動方向合併碎塊。"""
+                    g_c = _ensure_gray(f_target)
+                    g_p = _ensure_gray(f_target - stride)
+                    g_n = _ensure_gray(f_target + stride)
+                    if g_c is None or g_p is None or g_n is None:
+                        return None
+                    r_box = int(round(max(12.0, min(40.0, spd_val * df_step * 0.6))))
+                    rx0 = max(x_min, int(round(px - r_box)))
+                    rx1 = min(x_max, int(round(px + r_box + 1)))
+                    ry0 = max(y_min, int(round(py - r_box)))
+                    ry1 = min(y_max, int(round(py + r_box + 1)))
+                    if rx1 <= rx0 + 2 or ry1 <= ry0 + 2:
+                        return None
+                    sc_p = g_c[ry0:ry1, rx0:rx1]
+                    sp_p = g_p[ry0:ry1, rx0:rx1]
+                    sn_p = g_n[ry0:ry1, rx0:rx1]
+                    d1_p = sc_p - sp_p
+                    d2_p = sc_p - sn_p
+                    if pol_target == 1:
+                        m_p = (sc_p >= 78) & (d1_p >= 9) & (d2_p >= 9)
+                    else:
+                        m_p = (sp_p >= 150) & (sn_p >= 150) & (d1_p <= -12) & (d2_p <= -12)
+                    if not np.any(m_p):
+                        return None
+                    num_p, _, stats_p, cent_p = cv2.connectedComponentsWithStats(m_p.astype(np.uint8), connectivity=8)
+                    st_p = pose_states[f_target] if (pose_states is not None and f_target < len(pose_states)) else None
+                    b_box, w_xy, g_xy, t_sz = _pitcher_exclusion_boxes(st_p, proc_w, proc_h, orig_w, orig_h)
+                    frags: List[TemporalBlob] = []
+                    for kk in range(1, num_p):
+                        a_k = int(stats_p[kk, cv2.CC_STAT_AREA])
+                        bw_k = int(stats_p[kk, cv2.CC_STAT_WIDTH])
+                        bh_k = int(stats_p[kk, cv2.CC_STAT_HEIGHT])
+                        if a_k < 2 or a_k > max_area:
+                            continue
+                        if max(bw_k, bh_k) > max_dim or min(bw_k, bh_k) > max_short_axis:
+                            continue
+                        if max(bw_k, bh_k) / max(1.0, float(min(bw_k, bh_k))) > 5.5:
+                            continue
+                        cx_k = float(cent_p[kk][0]) + rx0
+                        cy_k = float(cent_p[kk][1]) + ry0
+                        if camera_angle != "behind_catcher" and b_box is not None:
+                            bx0, by0, bx1, by1 = b_box
+                            if bx0 <= cx_k <= bx1 and by0 <= cy_k <= by1:
+                                near_w = w_xy is not None and math.hypot(cx_k - w_xy[0], cy_k - w_xy[1]) <= t_sz * 0.45
+                                if not near_w:
+                                    continue
+                        if camera_angle != "behind_catcher" and g_xy is not None and t_sz > 0:
+                            if math.hypot(cx_k - g_xy[0], cy_k - g_xy[1]) <= t_sz * 0.28:
+                                continue
+                        br_k = float(g_c[min(proc_h - 1, max(0, int(round(cy_k)))), min(proc_w - 1, max(0, int(round(cx_k))))])
+                        frags.append(TemporalBlob(cx_k, cy_k, float(bw_k), float(bh_k), float(a_k), br_k, pol_target))
+                    if not frags:
+                        return None
+                    frags = _merge_collinear_fragments(frags, ux_dir, uy_dir, spd_val, max_dim, max_short_axis)
+                    best_f: Optional[TemporalBlob] = None
+                    best_fe = 1e9
+                    for cand in frags:
+                        dx_k = cand.x - ref_b.x
+                        dy_k = cand.y - ref_b.y
+                        step_dk = math.hypot(dx_k, dy_k)
+                        if step_dk < min_step_base * 0.55 * df_step or step_dk > max_step_base * df_step:
+                            continue
+                        err_k = math.hypot(cand.x - px, cand.y - py)
+                        if err_k <= max(12.0, spd_val * df_step * 0.6) and err_k < best_fe:
+                            best_fe = err_k
+                            best_f = cand
+                    return best_f
+
                 for c in range(seed_entry_idx + 1, len(cands_by_frame)):
                     f_c, ts_c, blobs_c = cands_by_frame[c]
                     last_f, last_ts, last_b = track[-1]
@@ -405,21 +609,61 @@ def extract_temporal_ball_tracks(
                     if ts_c - ts_a > 920.0:
                         break
 
+                    # 若當前與上一幀之間存在被跳過的空白幀（例如中間幀僅有低對比度模糊拖影），先嘗試局部低對比補采
+                    if df > 1 and len(track) >= 2 and prev_speed > 0.5:
+                        for f_mid in range(last_f + 1, f_c):
+                            if f_mid < stride or f_mid >= len(frames) - stride:
+                                continue
+                            df_m = f_mid - last_f
+                            pred_vx_m = vx * speed_ratio
+                            pred_vy_m = vy * speed_ratio
+                            pred_spd_m = math.hypot(pred_vx_m, pred_vy_m)
+                            if pred_spd_m <= 0.5:
+                                continue
+                            pmx = last_b.x + pred_vx_m * df_m
+                            pmy = last_b.y + pred_vy_m * df_m
+                            m_norm = math.hypot(pred_vx_m, pred_vy_m) + 1e-6
+                            rec_mid = _recover_low_contrast_blob(
+                                f_mid, pmx, pmy, pred_vx_m / m_norm, pred_vy_m / m_norm,
+                                pred_spd_m, b0.polarity, last_b, df_m,
+                            )
+                            if rec_mid is not None:
+                                new_vx = (rec_mid.x - last_b.x) / df_m
+                                new_vy = (rec_mid.y - last_b.y) / df_m
+                                new_spd = math.hypot(new_vx, new_vy)
+                                if prev_speed > 1.5:
+                                    inst_ratio = max(0.55, min(1.6 if approaching else 1.35, new_spd / prev_speed))
+                                    speed_ratio = 0.5 * speed_ratio + 0.5 * inst_ratio
+                                vx, vy = new_vx, new_vy
+                                prev_speed = new_spd
+                                track.append((f_mid, round(times_ms[f_mid], 2), rec_mid))
+                                last_f, last_ts, last_b = track[-1]
+
+                    df = f_c - last_f
+                    if df <= 0 or df > max_gap_frames:
+                        continue
+
                     # Perspective-aware predicted velocity & position
                     pred_vx = vx * speed_ratio
                     pred_vy = vy * speed_ratio
                     pred_x = last_b.x + pred_vx * df
                     pred_y = last_b.y + pred_vy * df
                     pred_spd = math.hypot(pred_vx, pred_vy)
+                    v_norm_dir = math.hypot(pred_vx, pred_vy) + 1e-6
+                    ux_dir, uy_dir = pred_vx / v_norm_dir, pred_vy / v_norm_dir
 
                     # Search radius scales with predicted step (tight when slow near plate, wider near hand)
                     tol = max(7.5, min(28.0, pred_spd * df * 0.55 + 5.0))
 
+                    # 若球在高速拖影下斷裂成同極性兩小塊，先沿運動方向合併候選碎片
+                    merged_cands = _merge_collinear_fragments(
+                        [b for b in blobs_c if b.polarity == b0.polarity],
+                        ux_dir, uy_dir, pred_spd, max_dim, max_short_axis,
+                    )
+
                     best_cand = None
                     best_err = 1e9
-                    for cand in blobs_c:
-                        if cand.polarity != b0.polarity:
-                            continue
+                    for cand in merged_cands:
                         dx = cand.x - last_b.x
                         dy = cand.y - last_b.y
                         step_d = math.hypot(dx, dy)
@@ -447,6 +691,12 @@ def extract_temporal_ball_tracks(
                         if err <= eff_tol and err < best_err:
                             best_err = err
                             best_cand = cand
+
+                    # 當前幀若仍無高對比候選，嘗試對 f_c 做低對比度局部補采
+                    if best_cand is None and len(track) >= 2 and pred_spd > 0.5:
+                        best_cand = _recover_low_contrast_blob(
+                            f_c, pred_x, pred_y, ux_dir, uy_dir, pred_spd, b0.polarity, last_b, df
+                        )
 
                     if best_cand is not None:
                         new_vx = (best_cand.x - last_b.x) / df
@@ -512,9 +762,9 @@ def extract_temporal_ball_tracks(
                 if not (300.0 <= dt_ms <= 900.0):
                     continue
 
-                # Perspective size consistency (use early-3 / late-3 extrema so a 1-frame release peek or glove flash doesn't hide depth shrink)
-                early_szs = [max(p[2].w, p[2].h) for p in track[: min(3, len(track))]]
-                late_szs = [max(p[2].w, p[2].h) for p in track[max(0, len(track) - 3) :]]
+                # 透視尺寸一致性：改用等效直徑 sqrt(w*h)，避免單軸高速拖影扭曲 sizeRatio
+                early_szs = [_equiv_diameter(p[2].w, p[2].h) for p in track[: min(3, len(track))]]
+                late_szs = [_equiv_diameter(p[2].w, p[2].h) for p in track[max(0, len(track) - 3) :]]
                 start_sz = max(early_szs)
                 end_sz = min(late_szs)
                 size_ratio = max(start_sz / max(1.0, end_sz), max(late_szs) / max(1.0, min(early_szs)))
@@ -669,8 +919,8 @@ def extract_temporal_ball_tracks(
                 step_back = math.hypot(b_first.x - nx, b_first.y - ny)
                 ts_prev = round(times_ms[f_prev], 2)
                 new_span_ms = ext_tr[-1][1] - ts_prev
-                first_size = max(b_first.w, b_first.h)
-                recovered_size = max(nbw, nbh)
+                first_size = _equiv_diameter(b_first.w, b_first.h)
+                recovered_size = _equiv_diameter(nbw, nbh)
                 size_plausible = (recovered_size <= first_size * 1.15 + 1
                                   if camera_angle == "behind_catcher" else recovered_size >= first_size * 0.70)
                 if (
@@ -724,7 +974,7 @@ def extract_temporal_ball_tracks(
                         nbw = float(np.ptp(xs_p) + 1)
                         nbh = float(np.ptp(ys_p) + 1)
                         dot_fwd = (nx - b_last.x) * step_x + (ny - b_last.y) * step_y
-                        not_glove_recoil = max(nbw, nbh) <= max(b_last.w, b_last.h) * 1.8 + 2.0
+                        not_glove_recoil = _equiv_diameter(nbw, nbh) <= _equiv_diameter(b_last.w, b_last.h) * 1.8 + 2.0
                         if dot_fwd > 0 and not_glove_recoil and math.hypot(nx - pred_nx, ny - pred_ny) <= 7.0:
                             ext_tr.append((
                                 f_next,

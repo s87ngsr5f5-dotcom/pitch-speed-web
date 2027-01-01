@@ -145,6 +145,58 @@ describe('automatic endpoints', () => {
       .toMatchObject({ flightTimeMs: 440 });
   });
 
+  it('uses equivalent diameter for blurred launches and scales sparse padding at 60fps', () => {
+    // 起手运动模糊拉长 14x5（等效直径 sqrt(70)≈8.37）到远端 4x4（等效直径 4），sizeRatio ≈ 2.09 >= 1.30
+    // 若仅用 min(w, h) 则 5/4 = 1.25 < 1.30 会被误杀；等效直径可准确识别透视缩小
+    const blurredShrinking = Array.from({ length: 13 }, (_, i) => {
+      const t = i / 12;
+      const w = i < 3 ? 14 - i * 2 : Math.max(4, 9 - i * 0.45);
+      const h = i < 3 ? 5 : Math.max(4, 9 - i * 0.45);
+      return {
+        x: 320 + 180 * t,
+        y: 160 + 180 * t,
+        width: w,
+        height: h,
+        confidence: 0.85,
+        timestampMs: 1000 + i * 33.33,
+      };
+    });
+    expect(estimateAutomaticPitchFlight({
+      detections: blurredShrinking,
+      videoWidth,
+      videoHeight,
+      cameraAngle,
+      distanceMeters: 18.44,
+      isFinalized: true,
+    })).not.toBeNull();
+
+    // 60fps 高速流（medianDt ≈ 16.67ms <= 22ms）首帧缺失 1 帧（间隔 33.34ms > 16.67 * 1.65）时按 16.67ms 补偿，而非 33.37ms
+    const track60 = Array.from({ length: 25 }, (_, i) => {
+      const t = i / 24;
+      const sz = 11 - t * 4.5;
+      return {
+        x: 320 + 180 * t,
+        y: 160 + 180 * t,
+        width: sz,
+        height: sz,
+        confidence: 0.85,
+        timestampMs: i * 16.67,
+      };
+    }).filter((_, i) => i !== 1);
+    const res60 = estimateAutomaticPitchFlight({
+      detections: track60,
+      videoWidth,
+      videoHeight,
+      cameraAngle,
+      distanceMeters: 18.44,
+      isFinalized: true,
+    });
+    expect(res60).not.toBeNull();
+    // 原 span = 24 * 16.67 = 400.08ms，扣除 1 帧 60fps 补偿 16.67ms ≈ 383.4ms（不会误扣 33.37ms）
+    expect(res60!.flightTimeMs).toBeGreaterThan(380);
+    expect(res60!.flightTimeMs).toBeLessThan(390);
+  });
+
   it('compares projected speeds at contact using the two actual frame intervals', () => {
     const samples = flight.map((sample, index) => {
       const elapsed = index === flight.length - 1 ? 420 : index * (400 / 9);

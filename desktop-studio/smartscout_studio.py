@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, asdict, replace
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -64,6 +64,92 @@ PITCH_COLORS = {
     "指叉球": (236, 72, 153),
     "變速球": (16, 185, 129),
 }
+
+
+@dataclass(frozen=True)
+class FpsTelemetry:
+    target_fps: int
+    measured_fps: float
+    is_below_target: bool
+
+
+def equiv_diameter(w: float, h: float) -> float:
+    """計算等效直徑 sqrt(w * h)，避免高速模糊長條誤導透視尺寸比較。"""
+    return math.sqrt(max(1.0, float(w) * float(h)))
+
+
+def sanitize_video_fps(raw_fps: float) -> float:
+    """防護異常 / VFR / NaN 影片幀率，夾限在 [15.0, 240.0] 區間。"""
+    if not isinstance(raw_fps, (int, float)) or not math.isfinite(raw_fps) or raw_fps <= 0:
+        return 30.0
+    return max(15.0, min(240.0, float(raw_fps)))
+
+
+def compute_fps_telemetry(timestamps_ms: Sequence[float], target_fps: int = 60) -> FpsTelemetry:
+    """依據最近真實影格時間戳滑動視窗中位數間隔，計算實測 FPS 與是否低於目標。"""
+    dts = [
+        timestamps_ms[i] - timestamps_ms[i - 1]
+        for i in range(1, len(timestamps_ms))
+        if 1.0 <= (timestamps_ms[i] - timestamps_ms[i - 1]) <= 500.0
+    ]
+    if len(dts) < 10:
+        return FpsTelemetry(target_fps=target_fps, measured_fps=float(target_fps), is_below_target=False)
+    dts.sort()
+    median_dt = dts[len(dts) // 2]
+    measured_fps = max(1.0, min(240.0, 1000.0 / max(1.0, median_dt)))
+    is_below = measured_fps > 0 and measured_fps < target_fps * 0.85
+    return FpsTelemetry(target_fps=target_fps, measured_fps=round(measured_fps, 1), is_below_target=is_below)
+
+
+def compute_live_buffer_maxlen(measured_fps: float) -> int:
+    """即時環形緩衝上限（至少 240 幀，約容納 8 秒原生串流）。"""
+    safe_fps = max(15.0, min(240.0, float(measured_fps) if math.isfinite(measured_fps) else 60.0))
+    return max(240, round(safe_fps * 8))
+
+
+def compute_temporal_half_frame_pad_ms(timestamps_ms: Sequence[float]) -> float:
+    """三幀差分動態半幀補償：0.5 * min(33.4, median_dt)。"""
+    dts = [
+        timestamps_ms[i] - timestamps_ms[i - 1]
+        for i in range(1, len(timestamps_ms))
+        if 1.0 <= (timestamps_ms[i] - timestamps_ms[i - 1]) <= 200.0
+    ]
+    if not dts:
+        return 16.7
+    dts.sort()
+    median_dt = dts[len(dts) // 2]
+    return 0.5 * min(33.4, median_dt)
+
+
+def is_plausible_yolo_ball(
+    x: float,
+    y: float,
+    bw: float,
+    bh: float,
+    w: int,
+    h: int,
+    static_bins: set,
+    in_pants: bool = False,
+) -> bool:
+    """YOLO 飛行走廊球體候選過濾（放寬高速模糊球長寬比至 4.5，同時限制短邊防燈管誤報）。"""
+    if not (0 <= x < w and h * 0.08 <= y <= h * 0.78):
+        return False
+    if not (0 < bw <= w * 0.16 and 0 < bh <= h * 0.12):
+        return False
+    short_side = min(bw, bh)
+    long_side = max(bw, bh)
+    if short_side <= 0:
+        return False
+    aspect = long_side / short_side
+    if aspect > 4.5:
+        return False
+    if aspect > 2.4 and short_side > min(min(w, h) * 0.045, 32.0):
+        return False
+    if (int(x // 14), int(y // 14)) in static_bins:
+        return False
+    if in_pants:
+        return False
+    return True
 
 
 @dataclass
@@ -144,7 +230,7 @@ class OnnxBallDetector:
             cy = float((out[1, i] - dy) * sy)
             bw = float(out[2, i] * sx)
             bh = float(out[3, i] * sy)
-            if not (0.08 * h <= cy <= 0.78 * h and bw <= w * 0.14 and bh <= h * 0.10):
+            if not (0.08 * h <= cy <= 0.78 * h and bw <= w * 0.16 and bh <= h * 0.12):
                 continue
             if any(math.hypot(cx - px, cy - py) < max(18.0, w * 0.03) for px, py, *_ in picked):
                 continue
@@ -272,8 +358,8 @@ def estimate_pitch_segments(
                         s += 1
             if e - s >= 5:
                 d_first, d_last = dets[s], dets[e]
-                early_szs = [max(dets[k].width, dets[k].height) for k in range(s, min(e + 1, s + 3))]
-                late_szs = [max(dets[k].width, dets[k].height) for k in range(max(s, e - 2), e + 1)]
+                early_szs = [equiv_diameter(dets[k].width, dets[k].height) for k in range(s, min(e + 1, s + 3))]
+                late_szs = [equiv_diameter(dets[k].width, dets[k].height) for k in range(max(s, e - 2), e + 1)]
                 size_ratio = max(max(early_szs) / max(1.0, min(late_szs)), max(late_szs) / max(1.0, min(early_szs)))
                 span = math.hypot(pts[e][0] - pts[s][0], pts[e][1] - pts[s][1])
                 arc_span = max(math.hypot(pts[k][0] - pts[s][0], pts[k][1] - pts[s][1]) for k in range(s, e + 1))
@@ -282,8 +368,21 @@ def estimate_pitch_segments(
                 is_depth = size_ratio >= 1.30 and eff_span >= 0.014
                 is_approaching = camera_angle != "behind_catcher" or np.mean(late_szs) >= np.mean(early_szs) * 1.12
                 is_oblique = span >= 0.14 and (size_ratio >= 1.12 or (e - s) >= 7)
-                rel_pad = 33.37 if adjust_for_sparse_detections and s == seg_start and steps[s][2] > 45 else 0.0
-                cat_pad = 33.37 if adjust_for_sparse_detections and e == seg_end and steps[e - 1][2] > 45 and size_ratio >= 1.50 else 0.0
+                # 稀疏掉幀 1 幀補偵測：30fps 區間嚴守 33.37ms，僅當高幀率 (median_dt <= 22ms) 依實際幀距縮放
+                seg_dts = sorted(steps[k][2] for k in range(s, e) if steps[k][2] > 0)
+                seg_median_dt = seg_dts[len(seg_dts) // 2] if seg_dts else 33.37
+                if seg_median_dt <= 22.0:
+                    sparse_pad_ms = min(33.37, seg_median_dt)
+                    sparse_gap_thresh = seg_median_dt * 1.65
+                else:
+                    sparse_pad_ms = 33.37
+                    sparse_gap_thresh = 45.0
+                rel_pad = sparse_pad_ms if adjust_for_sparse_detections and s == seg_start and steps[s][2] > sparse_gap_thresh else 0.0
+                cat_pad = (
+                    sparse_pad_ms
+                    if adjust_for_sparse_detections and e == seg_end and steps[e - 1][2] > sparse_gap_thresh and size_ratio >= 1.50
+                    else 0.0
+                )
                 # 亞幀進手套端點修正：若最後一步位移明顯小於前一步，扣除球已停在捕手手套內的死時間
                 sub_catch_trim = 0.0
                 if e - s >= 3:
@@ -670,7 +769,7 @@ def scan_video(
     pose_gate: Optional["PitcherPoseGate"] = None,
 ) -> Tuple[List[Tuple[List[Detection], float, float]], float, int, int, str]:
     cap = cv2.VideoCapture(str(video_path))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    fps = sanitize_video_fps(cap.get(cv2.CAP_PROP_FPS))
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     # Keep the established full-clip analysis for the ordinary single-pitch workflow.
@@ -962,16 +1061,11 @@ def _scan_frames(
 
             def plausible_ball(candidate: Tuple[float, float, float, float, float]) -> bool:
                 x, y, bw, bh, _ = candidate
-                return (
-                    0 <= x < w and h * 0.08 <= y <= h * 0.78
-                    and 0 < bw <= w * 0.14 and 0 < bh <= h * 0.10
-                    and max(bw, bh) <= 2.4 * min(bw, bh)
-                    and (int(x // 14), int(y // 14)) not in static_bins
-                    and not (
-                        PitcherPoseGate is not None
-                        and PitcherPoseGate.is_inside_pitcher_pants(st, x, y, max(bw, bh), len(dets))
-                    )
+                in_pants = bool(
+                    PitcherPoseGate is not None
+                    and PitcherPoseGate.is_inside_pitcher_pants(st, x, y, equiv_diameter(bw, bh), len(dets))
                 )
+                return is_plausible_yolo_ball(x, y, bw, bh, w, h, static_bins, in_pants=in_pants)
 
             dyn = [candidate for candidate in cands if plausible_ball(candidate)]
             if not dyn:
@@ -1063,16 +1157,17 @@ def _scan_frames(
                     )
                     for d in tr
                 ]
-                # 3-frame temporal diff first separates ~0.5 frame after fingertip release and loses ~0.5 frame before mitt closure
+                # 三幀差分端點動態半幀補償：依軌跡實際中位數幀間隔計算 0.5 * min(33.4, median_dt)
                 if len(t_dets) >= 6:
                     raw_span = t_dets[-1].timestamp_ms - t_dets[0].timestamp_ms
                     if 300.0 <= raw_span < 395.0:
+                        half_pad = compute_temporal_half_frame_pad_ms([d.timestamp_ms for d in t_dets])
                         t_dets[0] = Detection(
-                            t_dets[0].frame_idx, t_dets[0].timestamp_ms - 16.7,
+                            t_dets[0].frame_idx, t_dets[0].timestamp_ms - half_pad,
                             t_dets[0].x, t_dets[0].y, t_dets[0].width, t_dets[0].height, t_dets[0].confidence,
                         )
                         t_dets[-1] = Detection(
-                            t_dets[-1].frame_idx, t_dets[-1].timestamp_ms + 16.7,
+                            t_dets[-1].frame_idx, t_dets[-1].timestamp_ms + half_pad,
                             t_dets[-1].x, t_dets[-1].y, t_dets[-1].width, t_dets[-1].height, t_dets[-1].confidence,
                         )
                 temporal_segments = estimate_pitch_segments(
@@ -1216,7 +1311,13 @@ class LiveCameraAnalyzer:
         return results
 
 
-def run_live_camera(camera_index: int, distance_m: float, camera_angle: str, flight_distance_m: Optional[float] = None) -> int:
+def run_live_camera(
+    camera_index: int,
+    distance_m: float,
+    camera_angle: str,
+    flight_distance_m: Optional[float] = None,
+    target_fps: int = 60,
+) -> int:
     pose_model = REPO_ROOT / "public" / "models" / "pitcher_pose_int8.onnx"
     if extract_temporal_ball_tracks is None:
         print("即時模式需要三幀差分引擎。", file=sys.stderr)
@@ -1237,13 +1338,14 @@ def run_live_camera(camera_index: int, distance_m: float, camera_angle: str, fli
         capture.release()
         print("無法開啟桌面相機。", file=sys.stderr)
         return 1
-    capture.set(cv2.CAP_PROP_FPS, 30)
+    target_fps = max(30, min(240, int(target_fps)))
+    capture.set(cv2.CAP_PROP_FPS, target_fps)
     cv2.setNumThreads(min(2, cv2.getNumThreads()))
-    minimum_step = 24 if capture.get(cv2.CAP_PROP_FPS) > 40 else 0
-    frames: deque[LiveCameraFrame] = deque(maxlen=240)
+    recent_ts: deque[float] = deque(maxlen=36)
+    fps_telemetry = FpsTelemetry(target_fps=target_fps, measured_fps=float(target_fps), is_below_target=False)
+    frames: deque[LiveCameraFrame] = deque(maxlen=compute_live_buffer_maxlen(float(target_fps)))
     pending = None
     latest = None
-    last_capture = -math.inf
     next_scan = None
     index = 0
     checkpoints = []
@@ -1303,20 +1405,24 @@ def run_live_camera(camera_index: int, distance_m: float, camera_angle: str, fli
             now = time.perf_counter() * 1000 - started_ms
             h, w = image.shape[:2]
             preview_size = (w, h)
-            if now - last_capture >= minimum_step:
-                scale = min(1, 540 / min(w, h))
-                sample = image if scale == 1 else cv2.resize(image, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
-                if frames and frames[-1].image.shape != sample.shape:
-                    frames.clear()
-                    latest = None
-                    next_scan = None
-                if next_scan is None:
-                    next_scan = now + 850
-                frames.append(LiveCameraFrame(index, now, sample))
-                last_capture = now
-                index += 1
-                while frames and now - frames[0].timestamp_ms > 8000:
-                    frames.popleft()
+            recent_ts.append(now)
+            if len(recent_ts) >= 12:
+                fps_telemetry = compute_fps_telemetry(list(recent_ts), target_fps=target_fps)
+                target_maxlen = compute_live_buffer_maxlen(fps_telemetry.measured_fps)
+                if frames.maxlen != target_maxlen:
+                    frames = deque(frames, maxlen=target_maxlen)
+            scale = min(1, 540 / min(w, h))
+            sample = image if scale == 1 else cv2.resize(image, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+            if frames and frames[-1].image.shape != sample.shape:
+                frames.clear()
+                latest = None
+                next_scan = None
+            if next_scan is None:
+                next_scan = now + 850
+            frames.append(LiveCameraFrame(index, now, sample))
+            index += 1
+            while frames and now - frames[0].timestamp_ms > 8000:
+                frames.popleft()
 
             if pending is not None and pending[0].done():
                 result, (mh, mw) = pending
@@ -1372,6 +1478,13 @@ def run_live_camera(camera_index: int, distance_m: float, camera_angle: str, fli
                          else ("Select release" if not checkpoints else "Select plate or net" if len(checkpoints) == 1
                                else "Ready"))
                 cv2.putText(image, label, (18, 44), cv2.FONT_HERSHEY_SIMPLEX, 0.85, (255, 255, 255), 2)
+            fps_label = (
+                f"{round(fps_telemetry.measured_fps)} FPS (actual)"
+                if fps_telemetry.is_below_target
+                else f"{round(fps_telemetry.measured_fps)} FPS"
+            )
+            fps_color = (0, 215, 255) if fps_telemetry.is_below_target else (120, 240, 160)
+            cv2.putText(image, fps_label, (max(18, w - 240), 40), cv2.FONT_HERSHEY_SIMPLEX, 0.72, fps_color, 2, cv2.LINE_AA)
             cv2.imshow(window_name, image)
             if cv2.waitKey(1) == 27:
                 return 0
@@ -1506,6 +1619,7 @@ def main():
     parser = argparse.ArgumentParser(description="SmartScout AI Desktop High-Precision Batch Studio")
     parser.add_argument("inputs", nargs="*", help="One or more video files or folders")
     parser.add_argument("--camera", type=int, help="Open a local camera and refine pitch timing from buffered frames")
+    parser.add_argument("--fps", type=int, default=60, choices=[30, 60, 120], help="Target live camera FPS (default 60; supports 60/120)")
     parser.add_argument("--flight-distance", type=float, help="Measured distance between two manually selected camera checkpoints")
     parser.add_argument("-o", "--output", default=str(DEFAULT_OUTPUT_DIR), help="Output folder")
     parser.add_argument("--distance", type=float, default=18.44, help="Pitching distance in meters (default 18.44)")
@@ -1521,7 +1635,7 @@ def main():
     if args.camera is not None:
         if args.camera < 0 or args.inputs or not 3 < args.distance <= 40:
             parser.error("Use a non-negative camera index and a valid distance without video inputs")
-        return run_live_camera(args.camera, args.distance, args.angle, args.flight_distance)
+        return run_live_camera(args.camera, args.distance, args.angle, args.flight_distance, target_fps=args.fps)
 
     videos: List[Path] = []
     exts = {".mp4", ".mov", ".m4v", ".mkv", ".avi"}

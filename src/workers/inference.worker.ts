@@ -1,5 +1,6 @@
 import * as ort from 'onnxruntime-web/wasm';
 import { BallDetection, PitchActionPhase, WorkerInMessage, WorkerOutMessage } from '../types';
+import { isFlightCorridorBall } from '../core/ballFilter';
 
 const workerScope = self as unknown as {
   postMessage: (msg: WorkerOutMessage) => void;
@@ -266,13 +267,17 @@ workerScope.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
         if (!session) throw new Error('ONNX model is not ready');
         const frame = preprocess(msg.bitmap);
         const results = await session.run({ [session.inputNames[0]]: frame.tensor });
-        const candidates = parseTopKBalls(
+        const rawCandidates = parseTopKBalls(
           results[session.outputNames[0]],
           msg.origWidth,
           msg.origHeight,
           msg.timestampMs,
           frame,
           msg.offlineScan ? 0.18 : undefined,
+        );
+        // 统一放宽至模糊球长宽比上限 (aspect <= 4.5)，不因 aspect > 2.4 误杀高速拖影球
+        const candidates = rawCandidates.filter((c) =>
+          isFlightCorridorBall(c, msg.origWidth, msg.origHeight, true),
         );
         let detection: BallDetection | null = candidates[0] ?? null;
         // 球飛向本壘變小（4–8px）被全畫面漏掉（或預測落點附近無候選）時，自動以預測落點做 2.8x 局部放大補抓
@@ -305,7 +310,10 @@ workerScope.onmessage = async (event: MessageEvent<WorkerInMessage>) => {
             Math.max(0.11, confThreshold - 0.05),
             3,
           ).filter(
-            (c) => Math.hypot(c.x - msg.predictedRoi!.x, c.y - msg.predictedRoi!.y) <= msg.predictedRoi!.radius,
+            (c) =>
+              Math.hypot(c.x - msg.predictedRoi!.x, c.y - msg.predictedRoi!.y) <= msg.predictedRoi!.radius &&
+              // 局部低门槛 (0.11) 命中且落在速度锥预测半径内时，允许 aspect <= 4.5 模糊球通过，绝不按 2.4 误丢
+              isFlightCorridorBall(c, msg.origWidth, msg.origHeight, true),
           );
           if (roiHits.length > 0) {
             candidates.push(...roiHits);

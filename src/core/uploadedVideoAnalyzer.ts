@@ -7,6 +7,7 @@ import { MAX_PITCH_SAMPLE_GAP_MS } from './smartScoutEngine';
 import { extractFlyingBallTrackFromFrames, MotionFrame } from './motionBallTracker';
 import { PitcherPoseGate, PoseKeypoints, PoseReleaseEvent } from './pitcherPoseGate';
 import { BallDetection, TunnelBoxConfig } from '../types';
+import { isFlightCorridorBall, spatialCellBin } from './ballFilter';
 
 export interface ActivitySample {
   timeSec: number;
@@ -30,12 +31,29 @@ export class SteadyActivityProfiler {
   private pw = 0;
   private ph = 0;
   private lastTimeSec = -1;
+  private mediaTimesSec: number[] = [];
   samples: ActivitySample[] = [];
 
   reset(): void {
     this.prevGray = null;
     this.lastTimeSec = -1;
+    this.mediaTimesSec = [];
     this.samples = [];
+  }
+
+  /** 记录 1.0x 播放期间 rVFC 提供的真实 mediaTime（秒），用于轻量探测视频原生 FPS */
+  recordMediaTime(mediaTimeSec: number): void {
+    if (!Number.isFinite(mediaTimeSec) || mediaTimeSec < 0) return;
+    const prev = this.mediaTimesSec[this.mediaTimesSec.length - 1];
+    if (prev === undefined || mediaTimeSec > prev + 0.002) {
+      this.mediaTimesSec.push(mediaTimeSec);
+      if (this.mediaTimesSec.length > 120) this.mediaTimesSec.shift();
+    }
+  }
+
+  /** 基于播放期观察到的 mediaTime 差值中位数判别原生 FPS（不足样本时返回 null） */
+  getObservedFps(): number | null {
+    return detectFpsFromMediaTimes(this.mediaTimesSec);
   }
 
   sample(video: HTMLVideoElement, timeSec: number): void {
@@ -183,7 +201,7 @@ export function pickPitchScanWindows(
 }
 
 function spatialBin(det: BallDetection): number {
-  return (Math.floor(det.x / 14) << 16) | (Math.floor(det.y / 14) & 0xffff);
+  return spatialCellBin(det, 14);
 }
 
 function hasStableAppearance(samples: BallDetection[]): boolean {
@@ -220,15 +238,96 @@ export function persistentBackgroundBins(frames: readonly BallDetection[][]): Se
   return result;
 }
 
-function isCorridorBall(det: BallDetection, vw: number, vh: number, hasRegion: boolean): boolean {
-  if (vw <= 0 || vh <= 0) return false;
-  const bw = Math.max(1, det.width);
-  const bh = Math.max(1, det.height);
-  if (Math.max(bw / bh, bh / bw) > 2.4) return false;
-  if (det.width > vw * 0.14 || det.height > vh * 0.1) return false;
-  if (hasRegion) return true;
-  const ny = det.y / vh;
-  return ny >= 0.08 && ny <= 0.78;
+/**
+ * 根据一组连续单调递增的 mediaTime（秒）中位帧间隔判别视频原生帧率（常见 30 / 60 / 120fps）。
+ */
+export function detectFpsFromMediaTimes(mediaTimesSec: readonly number[]): number | null {
+  if (mediaTimesSec.length < 6) return null;
+  const dtsMs: number[] = [];
+  for (let i = 1; i < mediaTimesSec.length; i++) {
+    const dtMs = (mediaTimesSec[i] - mediaTimesSec[i - 1]) * 1000;
+    if (dtMs >= 3 && dtMs <= 100) dtsMs.push(dtMs);
+  }
+  if (dtsMs.length < 5) return null;
+  dtsMs.sort((a, b) => a - b);
+  const medianDt = dtsMs[Math.floor(dtsMs.length / 2)];
+  const rawFps = 1000 / medianDt;
+  // 吸附至常见标准帧率（±10% 内），否则取实测并夹限 [24, 240]
+  for (const stdFps of [24, 25, 30, 50, 60, 120, 240]) {
+    if (Math.abs(rawFps - stdFps) <= stdFps * 0.1) return stdFps;
+  }
+  return Math.max(24, Math.min(240, Math.round(rawFps)));
+}
+
+/**
+ * 计算三帧差分轨迹端点动态半帧补偿（毫秒）：
+ * 30fps 下 ≈ 16.7ms，60fps 下 ≈ 8.3ms，120fps 下 ≈ 4.2ms，避免高速流多加多余飞行时间。
+ */
+export function computeTemporalHalfFramePadMs(
+  track: readonly Pick<BallDetection, 'timestampMs'>[],
+): number {
+  const dts: number[] = [];
+  for (let i = 1; i < track.length; i++) {
+    const dt = track[i].timestampMs - track[i - 1].timestampMs;
+    if (dt > 1 && dt < 200) dts.push(dt);
+  }
+  if (dts.length === 0) return 16.7;
+  dts.sort((a, b) => a - b);
+  const medianDt = dts[Math.floor(dts.length / 2)];
+  return Number((0.5 * Math.min(33.4, medianDt)).toFixed(2));
+}
+
+/**
+ * 两阶段轻量帧率探针核心逻辑（纯函数可单测）：
+ * 1) 第一阶段以 1/60s 步长采样 8 步（跨度 ~116.7ms）：
+ *    - 30fps 视频仅得 ~4 个唯一展示帧（< 6），8 步即快速判定并退回 30fps；
+ *    - 50/60/120fps 视频可得 >= 6 个唯一展示帧。
+ * 2) 若第一阶段检出 >= 6 个唯一展示帧，追加 7 个半步（+1/120s 偏移）以分辨 60fps 与 120fps。
+ */
+export async function probeFpsWithSampler(
+  startSec: number,
+  durationSec: number,
+  sampleAt: (timeSec: number) => Promise<number | null>,
+): Promise<number> {
+  const safeDuration = Math.max(0.2, durationSec);
+  const base = Math.max(0.02, Math.min(Math.max(0.02, safeDuration - 0.16), startSec));
+  const collected: number[] = [];
+
+  const appendUnique = (mediaTime: number | null) => {
+    if (mediaTime === null || !Number.isFinite(mediaTime)) return;
+    if (!collected.some((t) => Math.abs(t - mediaTime) <= 0.002)) {
+      collected.push(mediaTime);
+    }
+  };
+
+  // 第一阶段：8 步 × 1/60s（跨度 7/60 ≈ 116.7ms）
+  const step60 = 1 / 60;
+  for (let i = 0; i < 8; i++) {
+    const t = Math.min(safeDuration - 0.01, base + i * step60);
+    appendUnique(await sampleAt(t));
+  }
+
+  // 若高帧率候选（>= 6 个唯一帧），插采 7 个半步以精确区分 50 / 60 / 120fps
+  if (collected.length >= 6) {
+    for (let i = 0; i < 7; i++) {
+      const t = Math.min(safeDuration - 0.01, base + (i + 0.5) * step60);
+      appendUnique(await sampleAt(t));
+    }
+  }
+
+  collected.sort((a, b) => a - b);
+  return detectFpsFromMediaTimes(collected) ?? 30;
+}
+
+/**
+ * 在未经过 1.0x rVFC 播放观测时，在窗口起点执行两阶段轻量探针判别 30/50/60/120fps。
+ */
+async function probeVideoFps(video: HTMLVideoElement, startSec: number, durationSec: number): Promise<number> {
+  if (typeof video.requestVideoFrameCallback !== 'function') return 30;
+  return probeFpsWithSampler(startSec, durationSec, async (t) => {
+    const { ready, mediaTime } = await seekPresentationFrame(video, t);
+    return ready ? mediaTime : null;
+  });
 }
 
 function seekVideoTo(video: HTMLVideoElement, timeSec: number): Promise<boolean> {
@@ -256,7 +355,7 @@ export function fallbackFrameTimes(times: number[]): number[] {
   const gaps = times.slice(1).map((time, i) => time - times[i]);
   const median = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)];
   const avg = (times[times.length - 1] - times[0]) / gaps.length;
-  const period = [33.367, 16.683].find(dt => Math.abs(avg - dt) <= dt * 0.12);
+  const period = [33.367, 16.683, 8.342].find(dt => Math.abs(avg - dt) <= dt * 0.12);
   if (!period || median <= 0) return times;
   const maxNormal = Math.ceil(period / (median + 1)) * median + 2;
   if (gaps.some(gap => gap <= 0 || gap > maxNormal)) return times;
@@ -322,6 +421,8 @@ export interface SmartAnalyzeParams {
   preferredPitchType: string;
   region?: { x: number; y: number; width: number; height: number } | null;
   releaseEvents?: PoseReleaseEvent[] | null;
+  /** 1.0x 播放期间通过 rVFC 测得的原生帧率（未提供时将自动以 8 步微探针探测） */
+  observedPlaybackFps?: number | null;
   onScanFrame: (bitmap: ImageBitmap, timestampMs: number, width: number, height: number) => Promise<BallDetection[]>;
   onScanPoseFrame?: (
     bitmap: ImageBitmap,
@@ -383,7 +484,6 @@ export async function analyzeUploadedPitchWindows(
 
     const origW = hidden.videoWidth;
     const origH = hidden.videoHeight;
-    const stepSec = 1 / 30;
     const workCanvas = document.createElement('canvas');
 
     // Deterministic window selection (100% immune to 1.0x CPU jitter so identical videos ALWAYS produce identical speed!):
@@ -453,6 +553,16 @@ export async function analyzeUploadedPitchWindows(
       }
     }
 
+    // 轻量 FPS 探测（优先采用 1.0x 播放期 rVFC 实测帧率，否则执行 8 次微步探针）
+    const detectedFps =
+      params.observedPlaybackFps && params.observedPlaybackFps > 0
+        ? params.observedPlaybackFps
+        : await probeVideoFps(hidden, windows[0]?.startSec ?? 0.05, durationSec);
+    if (isCancelled()) return [];
+    const yoloHz = Math.min(120, Math.max(30, detectedFps));
+    const stepSec = 1 / yoloHz;
+    const temporalHz = Math.min(120, Math.max(36, Math.round(detectedFps * 1.15)));
+    const temporalStepSec = 1 / temporalHz;
     const catcherTemporalFirst = cameraAngle === 'behind_catcher' && !checkpoints;
     if (collectAll || searchEntireClip) {
       windows = [];
@@ -548,7 +658,7 @@ export async function analyzeUploadedPitchWindows(
       if (isCancelled()) return [];
       const mapped = detections.map((det) => region
         ? { ...det, x: region.x * origW + det.x, y: region.y * origH + det.y } : det
-      ).filter((det) => isCorridorBall(det, origW, origH, Boolean(region)));
+      ).filter((det) => isFlightCorridorBall(det, origW, origH, Boolean(region)));
       ballObservations.set(tsMs, mapped);
       if (ballObservations.size > 900) {
         const oldest = ballObservations.keys().next().value;
@@ -682,8 +792,7 @@ export async function analyzeUploadedPitchWindows(
       return cnt > 0 && sum / cnt < 0.35;
     };
 
-    // Nyquist-safe 36Hz stepping + duplicate frame skipping guarantees EVERY unique 30fps VFR frame appears exactly once!
-    const temporalStepSec = 1 / 36;
+    // 依據偵測到的原生 FPS 自適應無掉幀採樣步長（30fps 維持 36Hz；60/120fps 提升至 69–120Hz）
 
     for (const win of windows) {
       if (isCancelled()) return [];
@@ -839,13 +948,14 @@ export async function analyzeUploadedPitchWindows(
       const analyzeTemporalTrack = async (track: BallDetection[]): Promise<SmartAnalyzeResult | undefined> => {
         if (track.length < 6) return;
         const rawSpanMs = track[track.length - 1].timestampMs - track[0].timestampMs;
+        const halfPadMs = computeTemporalHalfFramePadMs(track);
         const alignedDets =
           rawSpanMs >= 335 && rawSpanMs < 395
             ? track.map((d, idx) =>
                 idx === 0
-                  ? { ...d, timestampMs: d.timestampMs - 16.7 }
+                  ? { ...d, timestampMs: d.timestampMs - halfPadMs }
                   : idx === track.length - 1
-                    ? { ...d, timestampMs: d.timestampMs + 16.7 }
+                    ? { ...d, timestampMs: d.timestampMs + halfPadMs }
                     : d,
               )
             : track;

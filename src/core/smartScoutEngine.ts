@@ -7,6 +7,7 @@ import {
   SpeedResult,
   TunnelBoxConfig,
 } from '../types';
+import { equivalentBallDiameter } from './ballFilter';
 
 export const DEFAULT_TUNNEL_CONFIGS: Record<
   'behind_pitcher' | 'behind_catcher',
@@ -175,8 +176,8 @@ export function estimateAutomaticPitchFlight({
       const span = Math.hypot(dx, dy);
       const flightTimeMs = detections[end].timestampMs - detections[start].timestampMs;
       const speedKmh = distance * 3600 / flightTimeMs / 0.955;
-      const startSize = Math.max(detections[start].width, detections[start].height);
-      const endSize = Math.max(detections[end].width, detections[end].height);
+      const startSize = equivalentBallDiameter(detections[start].width, detections[start].height);
+      const endSize = equivalentBallDiameter(detections[end].width, detections[end].height);
       if (cameraAngle === 'behind_catcher' && endSize < startSize * 1.12) continue;
       const isDepthPerspectiveArc =
         startSize > endSize * 1.15 || endSize > startSize * 1.15;
@@ -255,8 +256,13 @@ export function estimateAutomaticPitchFlight({
         if (e - s >= 5) {
           const firstDet = detections[s];
           const lastDet = detections[e];
-          const earlySzs = detections.slice(s, Math.min(e + 1, s + 3)).map((d) => Math.max(d.width, d.height));
-          const lateSzs = detections.slice(Math.max(s, e - 2), e + 1).map((d) => Math.max(d.width, d.height));
+          // 使用等效直径计算表观大小变化，防止运动模糊拉长误导 sizeRatio
+          const earlySzs = detections
+            .slice(s, Math.min(e + 1, s + 3))
+            .map((d) => equivalentBallDiameter(d.width, d.height));
+          const lateSzs = detections
+            .slice(Math.max(s, e - 2), e + 1)
+            .map((d) => equivalentBallDiameter(d.width, d.height));
           const sizeRatio = Math.max(
             Math.max(...earlySzs) / Math.max(1, Math.min(...lateSzs)),
             Math.max(...lateSzs) / Math.max(1, Math.min(...earlySzs)),
@@ -275,9 +281,21 @@ export function estimateAutomaticPitchFlight({
           const meanSize = (samples: number[]) => samples.reduce((a, b) => a + b, 0) / samples.length;
           const isApproachingCatcher = cameraAngle !== 'behind_catcher' || meanSize(lateSzs) >= meanSize(earlySzs) * 1.12;
           const isObliqueTrack = sizeRatio >= 1.15 && span >= 0.14 && e < segEnd;
-          const releasePadMs = adjustForSparseDetections && s === segStart && steps[s]?.dt > 45 ? 33.37 : 0;
+          // 稀疏掉帧 1 帧补侦测：30fps 区间保留既有 33.37ms，仅高速流 (medianDt <= 22ms) 依实测间隔缩放
+          const segDts = steps
+            .slice(segStart, segEnd)
+            .map((step) => step.dt)
+            .filter((dt) => dt > 0 && dt <= MAX_PITCH_SAMPLE_GAP_MS)
+            .sort((a, b) => a - b);
+          const medianDt = segDts.length > 0 ? segDts[Math.floor(segDts.length / 2)] : 33.37;
+          const isHighFps = medianDt <= 22;
+          const sparseStepMinMs = isHighFps ? medianDt * 1.65 : 45;
+          const padUnitMs = isHighFps ? medianDt : 33.37;
+          const releasePadMs = adjustForSparseDetections && s === segStart && steps[s]?.dt > sparseStepMinMs ? padUnitMs : 0;
           const catchPadMs =
-            adjustForSparseDetections && e === segEnd && steps[e - 1]?.dt > 45 && sizeRatio >= 1.50 ? 33.37 : 0;
+            adjustForSparseDetections && e === segEnd && steps[e - 1]?.dt > sparseStepMinMs && sizeRatio >= 1.50
+              ? padUnitMs
+              : 0;
           // 亞幀進手套端點修正：若最後一步位移明顯小於前一步，扣除球已落入捕手手套的死時間
           let subCatchTrimMs = 0;
           if (e - s >= 3) {
@@ -362,8 +380,8 @@ export function estimateAutomaticPitchFlight({
       const first = track[0];
       const last = track[track.length - 1];
       const flightTimeMs = last.timestampMs - first.timestampMs;
-      const startSize = Math.max(first.width, first.height);
-      const endSize = Math.max(last.width, last.height);
+      const startSize = equivalentBallDiameter(first.width, first.height);
+      const endSize = equivalentBallDiameter(last.width, last.height);
       const sizeRatio = Math.max(startSize / Math.max(1, endSize), endSize / Math.max(1, startSize));
       const fdx = last.x - first.x;
       const fdy = last.y - first.y;
