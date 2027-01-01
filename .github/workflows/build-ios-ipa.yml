@@ -124,7 +124,7 @@ jobs:
 
       - name: Publish iPhone .ipa to GitHub Releases
         if: github.event_name == 'release' || inputs.publish_release == true
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.release_meta.outputs.tag }}
           name: SmartScout Pro iOS (${{ steps.release_meta.outputs.tag }})
