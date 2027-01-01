@@ -1,4 +1,5 @@
 import type { BallDetection, TunnelBoxConfig } from '../types';
+import { getBloodCore } from './bloodCoreBridge';
 
 export function measureCheckpointFlight(
   samples: BallDetection[],
@@ -7,6 +8,33 @@ export function measureCheckpointFlight(
   height: number,
   distance: number,
 ) {
+  const blood = getBloodCore();
+  if (blood && samples.length >= 2) {
+    const n = samples.length;
+    const xs = new Float64Array(n);
+    const ys = new Float64Array(n);
+    const ts = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      xs[i] = samples[i].x;
+      ys[i] = samples[i].y;
+      ts[i] = samples[i].timestampMs;
+    }
+    const r = checkpoints.releaseBox;
+    const s = checkpoints.strikeZoneBox;
+    return blood.measureCheckpointFlight(xs, ys, ts, [
+      r.cx,
+      r.cy,
+      r.width,
+      r.height,
+      s.cx,
+      s.cy,
+      s.width,
+      s.height,
+      width,
+      height,
+      distance,
+    ]);
+  }
   if (!(width > 0 && height > 0 && Number.isFinite(distance) && distance > 0)) return null;
   const release = checkpoints.releaseBox;
   const arrival = checkpoints.strikeZoneBox;

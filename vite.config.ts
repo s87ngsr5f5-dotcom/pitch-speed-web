@@ -16,6 +16,7 @@ export default defineConfig({
         { src: 'public/models/ball_yolo11n.onnx', dest: 'models' },
         { src: 'public/models/pitch_action_cls.onnx', dest: 'models' },
         { src: 'public/models/pitcher_pose_int8.onnx', dest: 'models' },
+        { src: 'public/wasm/pitch_core.wasm', dest: 'wasm' },
         {
           src: 'node_modules/onnxruntime-web/dist/*.{wasm,mjs}',
           dest: 'wasm',

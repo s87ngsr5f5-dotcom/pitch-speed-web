@@ -1,0 +1,92 @@
+/// 即时录影安全门控、双轨去重窗口判定与真实相机滑窗 FPS 遥测计算。
+namespace pitch_core.recording_logic
+
+pub const DUPLICATE_PITCH_WINDOW_MS: f64 = 1050.0
+pub const FAST_PATH_OK: u32 = 0u32
+pub const FAST_PATH_ERR_FRAMES: u32 = 1u32
+pub const FAST_PATH_ERR_SPAN: u32 = 2u32
+pub const FAST_PATH_ERR_NON_FORWARD: u32 = 3u32
+
+@derive(Copy, Eq, Show)
+pub struct FpsEval {
+    pub measured_fps: f64
+    pub is_below_target: bool
+}
+
+/// poseGate 未就绪时对 YOLO 快路径执行单向飞行走廊安全校验。
+/// 返回错误码：0=通过，1=帧数不足，2=空间跨距不足，3=非单向前进。
+pub fn validate_yolo_fast_path(
+    xs: [f64],
+    ys: [f64],
+    video_width: f64,
+    video_height: f64,
+    hit_glove_stop: bool,
+) -> u32 {
+    let n = xs.len()
+    let min_frames: u64 = if hit_glove_stop { 4u64 } else { 5u64 }
+    if n < min_frames || ys.len() != n {
+        return FAST_PATH_ERR_FRAMES
+    }
+
+    let dx = xs[n - 1] - xs[0]
+    let dy = ys[n - 1] - ys[0]
+    let span = std.f64.hypot(dx, dy)
+    let short_side = std.f64.min(video_width, video_height)
+    if !(short_side > 0.0) || span < short_side * 0.03 {
+        return FAST_PATH_ERR_SPAN
+    }
+
+    let forward_steps: u64 = 0
+    let step_count = n - 1
+    for i in 1..n {
+        let sx = xs[i] - xs[i - 1]
+        let sy = ys[i] - ys[i - 1]
+        if sx * dx + sy * dy > 0.0 {
+            forward_steps += 1
+        }
+    }
+
+    if forward_steps.to_f64() / std.f64.max(1.0, step_count.to_f64()) < 0.75 {
+        return FAST_PATH_ERR_NON_FORWARD
+    }
+    FAST_PATH_OK
+}
+
+/// 判定目标时间点是否落在最近已发布投球的 ±window_ms 去重窗口内。
+pub fn is_duplicate_pitch_window(
+    catch_ms: f64,
+    release_ms: f64,
+    last_catch_ms: f64,
+    last_release_ms: f64,
+    window_ms: f64,
+) -> bool {
+    let w = if window_ms > 0.0 { window_ms } else { DUPLICATE_PITCH_WINDOW_MS }
+    std.f64.abs(catch_ms - last_catch_ms) <= w || std.f64.abs(release_ms - last_release_ms) <= w
+}
+
+/// 基于最近帧间隔滑窗的中位数计算实测 FPS 与低帧率告警标志。
+pub fn evaluate_fps_telemetry(
+    intervals_ms: [f64],
+    total_recorded: u32,
+    target_fps: f64,
+) -> FpsEval {
+    let n = intervals_ms.len()
+    if total_recorded < 9u32 || n == 0 {
+        return FpsEval { measured_fps: 0.0, is_below_target: false }
+    }
+    let copy = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        copy.push(intervals_ms[i])
+    }
+    pitch_core.flight_physics.sort_f64_asc(mut copy)
+    let mid = n / 2
+    let median_dt = if n % 2 == 1 {
+        copy[mid]
+    } else {
+        (copy[mid - 1] + copy[mid]) * 0.5
+    }
+    let raw_fps = 1000.0 / std.f64.max(1.0, median_dt)
+    let measured_fps = std.f64.round(raw_fps * 10.0) / 10.0
+    let is_below_target = measured_fps > 0.0 && measured_fps < target_fps * 0.85
+    FpsEval { measured_fps, is_below_target }
+}

@@ -17,6 +17,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  blood-core:
+    name: Blood Core Check, Test & Native/Wasm Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install Clang & LLD (wasm-ld)
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install Blood v0.0.30
+        run: |
+          ver=0.0.30
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "$base/$archive" -o "/tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "/tmp/SHA256SUMS.txt"
+          (cd /tmp && grep "  $archive\$" SHA256SUMS.txt | sha256sum -c -)
+          tar -xzf "/tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - name: Blood Check, Lint & Test
+        working-directory: pitch-core
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test
+      - name: Build Blood Wasm32 & Linux Native cdylib
+        working-directory: pitch-core
+        run: |
+          blood build pitch_core.wasm_abi.pc_root --emit cdylib --target wasm32-unknown-unknown -o /tmp/pitch_core_ci.wasm
+          blood build pitch_core.wasm_abi.pc_root --emit cdylib -o ../desktop-studio/libpitch_core.so
+          ls -lh /tmp/pitch_core_ci.wasm ../desktop-studio/libpitch_core.so
+      - name: Verify Python Native ctypes Backend on Linux
+        run: |
+          python3 -c "import sys; sys.path.insert(0, 'desktop-studio'); from blood_core_bridge import get_blood_core; c = get_blood_core(); assert c is not None and c.backend_name == 'native-cdylib', c; assert abs(c.equivalent_ball_diameter(16.0, 4.0) - 8.0) < 1e-9; print('Verified Blood native-cdylib:', c.artifact_path)"
+
   build:
     name: Web Preflight & Production Build
     runs-on: ubuntu-latest
@@ -59,13 +96,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-pip-desktop-tests-
       - name: Install minimal test dependencies
-        run: pip install --upgrade pip && pip install numpy opencv-python-headless onnxruntime pillow
+        run: pip install --upgrade pip && pip install numpy opencv-python-headless onnxruntime pillow wasmtime
       - name: Run Desktop Studio Unit Tests
         run: python -m unittest discover -s desktop-studio/tests -v
 
   deploy:
     name: Deploy to GitHub Pages
-    needs: [build, desktop-tests]
+    needs: [blood-core, build, desktop-tests]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:

@@ -367,6 +367,32 @@ if (fs.existsSync(viteConfigPath)) {
   }
 }
 
+const bloodWasmPath = path.join(ROOT, 'public/wasm/pitch_core.wasm');
+if (!fs.existsSync(bloodWasmPath)) {
+  fail('缺少 Blood 核心 WebAssembly 產物：public/wasm/pitch_core.wasm');
+} else {
+  try {
+    const wasmBytes = fs.readFileSync(bloodWasmPath);
+    const mod = new WebAssembly.Module(wasmBytes);
+    const imports = WebAssembly.Module.imports(mod);
+    if (imports.length !== 0) {
+      fail(`Blood 核心 pitch_core.wasm 應為零 host imports，目前有 ${imports.length} 個`);
+    } else {
+      const inst = new WebAssembly.Instance(mod, {});
+      const ex = inst.exports;
+      if (typeof ex.__wasm_call_ctors === 'function') ex.__wasm_call_ctors();
+      const magic = typeof ex.pc_root === 'function' ? ex.pc_root(0) >>> 0 : 0;
+      if (magic === 0x50430001) {
+        pass(`Blood 核心 public/wasm/pitch_core.wasm 驗章通過（${wasmBytes.length} bytes，0 host imports，magic=0x50430001）`);
+      } else {
+        fail(`Blood 核心 pitch_core.wasm 魔數不符：0x${magic.toString(16)}`);
+      }
+    }
+  } catch (err) {
+    fail(`Blood 核心 pitch_core.wasm 載入驗證失敗：${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
 if (fs.existsSync(workerPath)) {
   const workerText = fs.readFileSync(workerPath, 'utf8');
   if (/numThreads\s*=\s*1/.test(workerText)) {
@@ -417,6 +443,7 @@ if (!SKIP_BUILD) {
       'dist/manifest.json',
       'dist/sw.js',
       'dist/models/ball_yolo11n.onnx',
+      'dist/wasm/pitch_core.wasm',
       'dist/icons/apple-touch-icon.png',
     ];
 

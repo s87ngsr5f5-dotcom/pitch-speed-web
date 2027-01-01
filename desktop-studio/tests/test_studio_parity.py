@@ -289,6 +289,35 @@ class StudioParityTests(unittest.TestCase):
         tracks = extract_temporal_ball_tracks(frames, fps=30.0, frame_timestamps_ms=times)
         self.assertTrue(len(tracks) >= 1 and len(tracks[0]) >= 10)
 
+    def test_blood_core_bridge_active_and_parity(self) -> None:
+        from blood_core_bridge import get_blood_core
+
+        blood = get_blood_core()
+        self.assertIsNotNone(blood, "Blood core backend (native-cdylib or wasmtime) must be active")
+        self.assertIn(getattr(blood, "backend_name", ""), ("native-cdylib", "wasmtime"))
+
+        self.assertAlmostEqual(blood.equivalent_ball_diameter(16.0, 4.0), 8.0, places=6)
+        self.assertTrue(blood.is_flight_corridor_ball(320.0, 360.0, 32.0, 8.0, 1280.0, 720.0, False, 4.5))
+        self.assertFalse(blood.is_flight_corridor_ball(640.0, 360.0, 180.0, 43.0, 1280.0, 720.0, False, 4.5))
+
+        mean_err, max_err, ay_curv = blood.fit_quadratic_residual(
+            [100.0, 125.0, 150.0, 175.0, 200.0],
+            [100.0, 99.375, 102.5, 109.375, 120.0],
+            [0.0, 100.0, 200.0, 300.0, 400.0],
+        )
+        self.assertLess(mean_err, 1e-6)
+        self.assertLess(max_err, 1e-6)
+        self.assertAlmostEqual(ay_curv, 30.0, places=5)
+
+        self.assertTrue(
+            blood.has_approaching_perspective(
+                [100.0, 102.0, 105.0, 109.0, 116.0, 126.0],
+                [200.0, 202.0, 205.0, 210.0, 218.0, 230.0],
+                [0.0, 33.0, 66.0, 99.0, 132.0, 165.0],
+                [4.0, 4.2, 4.6, 5.1, 7.2, 8.4],
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

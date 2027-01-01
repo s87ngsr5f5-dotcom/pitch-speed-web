@@ -8,6 +8,7 @@ import { extractFlyingBallTrackFromFrames, MotionFrame } from './motionBallTrack
 import { PitcherPoseGate, PoseKeypoints, PoseReleaseEvent } from './pitcherPoseGate';
 import { BallDetection, TunnelBoxConfig } from '../types';
 import { isFlightCorridorBall, spatialCellBin } from './ballFilter';
+import { getBloodCore, initBloodCore } from './bloodCoreBridge';
 
 export interface ActivitySample {
   timeSec: number;
@@ -117,7 +118,10 @@ export class SteadyActivityProfiler {
           }
         }
         // 同时核查全局与画面外圈静止度，防止片尾镜头缓慢移走产生假高能量把窗口吸到片尾
-        const borderSteady = borderTotal === 0 || borderChanged / borderTotal <= 0.10;
+        const blood = getBloodCore();
+        const borderSteady = blood
+          ? blood.isBorderSteady(this.prevGray, gray, pw, ph, 0.10)
+          : borderTotal === 0 || borderChanged / borderTotal <= 0.10;
         const isSteady = total > 0 && highDiff / total <= 0.5 && changed / total <= 0.14 && borderSteady;
         const energy = isSteady ? activePixels / Math.max(1, total) : 0;
         this.samples.push({ timeSec, energy });
@@ -463,6 +467,7 @@ export async function analyzeUploadedPitchWindows(
   params: SmartAnalyzeParams,
   ballObservations = new Map<number, BallDetection[]>(),
 ): Promise<SmartAnalyzeResult[]> {
+  await initBloodCore();
   const {
     videoUrl,
     durationSec,
@@ -560,7 +565,10 @@ export async function analyzeUploadedPitchWindows(
                 }
               }
             }
-            const borderSteady = borderTotal === 0 || borderChanged / borderTotal <= 0.10;
+            const blood = getBloodCore();
+            const borderSteady = blood
+              ? blood.isBorderSteady(g1, g2, cpw, cph, 0.10)
+              : borderTotal === 0 || borderChanged / borderTotal <= 0.10;
             const isSteady = total > 0 && highDiff / total <= 0.5 && changed / total <= 0.14 && borderSteady;
             probed.push({ timeSec: t, energy: isSteady ? active / Math.max(1, total) : 0 });
           } catch {

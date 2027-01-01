@@ -1,3 +1,5 @@
+import { getBloodCore } from './bloodCoreBridge';
+
 /** Average speed between manually marked events on a video timeline. */
 export function measureVideoFlight(
   releaseSeconds: number,
@@ -5,6 +7,10 @@ export function measureVideoFlight(
   distanceMeters: number,
   timeExpansion = 1,
 ) {
+  const blood = getBloodCore();
+  if (blood) {
+    return blood.measureVideoFlight(releaseSeconds, arrivalSeconds, distanceMeters, timeExpansion);
+  }
   if (![releaseSeconds, arrivalSeconds, distanceMeters, timeExpansion].every(Number.isFinite) ||
       releaseSeconds < 0 || arrivalSeconds <= releaseSeconds ||
       distanceMeters <= 0 || timeExpansion < 1) return null;

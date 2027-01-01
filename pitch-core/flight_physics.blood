@@ -1,0 +1,432 @@
+/// 投球飞行时间、双门控过线测速、2D 重力最小二乘速度解算与二次抛物线残差拟合。
+namespace pitch_core.flight_physics
+
+@derive(Copy, Eq, Show)
+pub struct VideoFlightResult {
+    pub average_kmh: f64
+    pub flight_seconds: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct QuadraticFit {
+    pub mean_err: f64
+    pub max_err: f64
+    pub ay_curv: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct WorldSpeedResult {
+    pub speed_kmh: f64
+    pub speed_mph: f64
+    pub flight_time_ms: f64
+    pub confidence_score: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CheckpointFlightResult {
+    pub average_kmh: f64
+    pub min_kmh: f64
+    pub max_kmh: f64
+    pub release_timestamp_ms: f64
+    pub arrival_timestamp_ms: f64
+}
+
+@derive(Copy, Eq, Show)
+priv struct LinearReg {
+    slope: f64
+    intercept: f64
+    r_squared: f64
+}
+
+/// 根据视频时间轴手动标注的出手与到达时刻计算平均球速。
+pub fn measure_video_flight(
+    release_seconds: f64,
+    arrival_seconds: f64,
+    distance_meters: f64,
+    time_expansion: f64,
+) -> Option<VideoFlightResult> {
+    if !std.f64.is_finite(release_seconds) ||
+       !std.f64.is_finite(arrival_seconds) ||
+       !std.f64.is_finite(distance_meters) ||
+       !std.f64.is_finite(time_expansion) {
+        return .None
+    }
+    if release_seconds < 0.0 || arrival_seconds <= release_seconds || distance_meters <= 0.0 || time_expansion < 1.0 {
+        return .None
+    }
+    let flight_seconds = (arrival_seconds - release_seconds) / time_expansion
+    let average_kmh = distance_meters / flight_seconds * 3.6
+    if !std.f64.is_finite(average_kmh) || flight_seconds < 0.12 || flight_seconds > 2.0 {
+        return .None
+    }
+    .Some(VideoFlightResult { average_kmh, flight_seconds })
+}
+
+/// 3x3 线性方程组主元高斯消元，用于二次最小二乘正规方程求解。
+priv fn solve_3x3(
+    s4: f64, s3: f64, s2: f64, s1: f64, s0: f64,
+    rhs0: f64, rhs1: f64, rhs2: f64,
+) -> Option<(f64, f64, f64)> {
+    let m: [f64; 12] = [
+        s4, s3, s2, rhs2,
+        s3, s2, s1, rhs1,
+        s2, s1, s0, rhs0,
+    ]
+    for col in 0..3u64 {
+        let pivot = col
+        let best = std.f64.abs(m[col * 4 + col])
+        for r in (col + 1)..3u64 {
+            let v = std.f64.abs(m[r * 4 + col])
+            if v > best {
+                best = v
+                pivot = r
+            }
+        }
+        if best < 1e-10 {
+            return .None
+        }
+        if pivot != col {
+            for c in 0..4u64 {
+                let tmp = m[col * 4 + c]
+                m[col * 4 + c] = m[pivot * 4 + c]
+                m[pivot * 4 + c] = tmp
+            }
+        }
+        let div = m[col * 4 + col]
+        for c in col..4u64 {
+            m[col * 4 + c] = m[col * 4 + c] / div
+        }
+        for r in 0..3u64 {
+            if r == col {
+                continue
+            }
+            let factor = m[r * 4 + col]
+            for c in col..4u64 {
+                m[r * 4 + c] = m[r * 4 + c] - factor * m[col * 4 + c]
+            }
+        }
+    }
+    .Some((m[3], m[7], m[11]))
+}
+
+/// 对轨迹点 (xs, ys, ts) 做归一化时间二次抛物线拟合，返回平均残差、最大残差与纵向曲率。
+pub fn fit_quadratic_residual(xs: [f64], ys: [f64], ts: [f64]) -> QuadraticFit {
+    let n = xs.len()
+    if n < 4 || ys.len() != n || ts.len() != n {
+        return QuadraticFit { mean_err: 999.0, max_err: 999.0, ay_curv: 0.0 }
+    }
+    let t0 = ts[0]
+    let span = std.f64.max(1.0, ts[n - 1] - t0)
+
+    let s0: f64 = 0.0
+    let s1: f64 = 0.0
+    let s2: f64 = 0.0
+    let s3: f64 = 0.0
+    let s4: f64 = 0.0
+    let bx0: f64 = 0.0
+    let bx1: f64 = 0.0
+    let bx2: f64 = 0.0
+    let by0: f64 = 0.0
+    let by1: f64 = 0.0
+    let by2: f64 = 0.0
+
+    for i in 0..n {
+        let u = (ts[i] - t0) / span
+        let u2 = u * u
+        s0 += 1.0
+        s1 += u
+        s2 += u2
+        s3 += u2 * u
+        s4 += u2 * u2
+        let x = xs[i]
+        let y = ys[i]
+        bx0 += x
+        bx1 += u * x
+        bx2 += u2 * x
+        by0 += y
+        by1 += u * y
+        by2 += u2 * y
+    }
+
+    let .Some((cx0, cx1, cx2)) = solve_3x3(s4, s3, s2, s1, s0, bx0, bx1, bx2) else {
+        return QuadraticFit { mean_err: 999.0, max_err: 999.0, ay_curv: 0.0 }
+    }
+    let .Some((cy0, cy1, cy2)) = solve_3x3(s4, s3, s2, s1, s0, by0, by1, by2) else {
+        return QuadraticFit { mean_err: 999.0, max_err: 999.0, ay_curv: 0.0 }
+    }
+
+    let sum_err: f64 = 0.0
+    let max_err: f64 = 0.0
+    for i in 0..n {
+        let u = (ts[i] - t0) / span
+        let px = cx0 * u * u + cx1 * u + cx2
+        let py = cy0 * u * u + cy1 * u + cy2
+        let e = std.f64.hypot(px - xs[i], py - ys[i])
+        sum_err += e
+        if e > max_err {
+            max_err = e
+        }
+    }
+    QuadraticFit {
+        mean_err: sum_err / n.to_f64(),
+        max_err,
+        ay_curv: cy0,
+    }
+}
+
+/// 一元线性回归（含 R^2 计算），用于世界坐标重力补偿测速。
+priv fn linear_regression(t: [f64], y: [f64]) -> LinearReg {
+    let n = t.len()
+    let nf = n.to_f64()
+    let sum_t: f64 = 0.0
+    let sum_y: f64 = 0.0
+    for i in 0..n {
+        sum_t += t[i]
+        sum_y += y[i]
+    }
+    let mean_t = sum_t / nf
+    let mean_y = sum_y / nf
+
+    let ss_tt: f64 = 0.0
+    let ss_ty: f64 = 0.0
+    let ss_yy: f64 = 0.0
+    for i in 0..n {
+        let dt = t[i] - mean_t
+        let dy = y[i] - mean_y
+        ss_tt += dt * dt
+        ss_ty += dt * dy
+        ss_yy += dy * dy
+    }
+    if ss_tt < 1e-12 {
+        return LinearReg { slope: 0.0, intercept: mean_y, r_squared: 0.0 }
+    }
+    let slope = ss_ty / ss_tt
+    let intercept = mean_y - slope * mean_t
+    let ss_res: f64 = 0.0
+    for i in 0..n {
+        let err = y[i] - (intercept + slope * t[i])
+        ss_res += err * err
+    }
+    let r_squared = if ss_yy < 1e-12 { 1.0 } else { 1.0 - ss_res / ss_yy }
+    LinearReg { slope, intercept, r_squared }
+}
+
+/// 基于世界坐标样本序列（米 / 毫秒）与重力补偿计算球速与综合置信度。
+pub fn compute_world_speed(
+    xs: [f64],
+    ys: [f64],
+    ts: [f64],
+    confs: [f64],
+    min_samples: u64,
+    gravity_mps2: f64,
+    air_drag_comp: f64,
+    min_kmh: f64,
+    max_kmh: f64,
+) -> Option<WorldSpeedResult> {
+    let n = xs.len()
+    if n < min_samples || ys.len() != n || ts.len() != n || confs.len() != n {
+        return .None
+    }
+    let t0 = ts[0]
+    let flight_time_ms = ts[n - 1] - t0
+    if flight_time_ms < 20.0 {
+        return .None
+    }
+
+    let times_sec = Vec.with_capacity<f64>(n)
+    let ys_comp = Vec.with_capacity<f64>(n)
+    let conf_sum: f64 = 0.0
+    for i in 0..n {
+        let dt_s = (ts[i] - t0) / 1000.0
+        times_sec.push(dt_s)
+        ys_comp.push(ys[i] + 0.5 * gravity_mps2 * dt_s * dt_s)
+        conf_sum += confs[i]
+    }
+
+    let reg_x = linear_regression(times_sec.view_of(), xs)
+    let reg_y = linear_regression(times_sec.view_of(), ys_comp.view_of())
+    let raw_speed_mps = std.f64.hypot(reg_x.slope, reg_y.slope)
+    let speed_kmh = raw_speed_mps * air_drag_comp * 3.6
+    if speed_kmh < min_kmh || speed_kmh > max_kmh {
+        return .None
+    }
+
+    let avg_det_conf = conf_sum / n.to_f64()
+    let sample_score = std.f64.min(1.0, n.to_f64() / 10.0)
+    let r2_clamped = std.f64.max(0.0, std.f64.min(1.0, reg_x.r_squared))
+    let raw_conf = r2_clamped * 0.65 + sample_score * 0.2 + avg_det_conf * 0.15
+
+    let kmh_rounded = std.f64.round(speed_kmh * 10.0) / 10.0
+    let mph_rounded = std.f64.round(speed_kmh * 0.621371 * 10.0) / 10.0
+    let conf_rounded = std.f64.round(raw_conf * 1000.0) / 1000.0
+
+    .Some(WorldSpeedResult {
+        speed_kmh: kmh_rounded,
+        speed_mph: mph_rounded,
+        flight_time_ms: std.f64.round(flight_time_ms),
+        confidence_score: conf_rounded,
+    })
+}
+
+/// 简单插入排序（f64 就地升序），避免依赖不稳定浮点全序比较。
+pub fn sort_f64_asc(mut vals: Vec<f64>) {
+    let n = vals.len()
+    for i in 1..n {
+        let key = vals[i]
+        let j = i
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1]
+            j -= 1
+        }
+        vals[j] = key
+    }
+}
+
+priv fn in_norm_box(x: f64, y: f64, width: f64, height: f64, cx: f64, cy: f64, bw: f64, bh: f64) -> bool {
+    std.f64.abs(x / width - cx) <= bw / 2.0 && std.f64.abs(y / height - cy) <= bh / 2.0
+}
+
+priv fn box_progress(x: f64, y: f64, width: f64, height: f64, rel_cx: f64, rel_cy: f64, dx: f64, dy: f64, len_sq: f64) -> f64 {
+    ((x / width - rel_cx) * dx + (y / height - rel_cy) * dy) / len_sq
+}
+
+priv fn crossing_time(
+    xs: [f64],
+    ys: [f64],
+    ts: [f64],
+    index: u64,
+    target: f64,
+    width: f64,
+    height: f64,
+    rel_cx: f64,
+    rel_cy: f64,
+    dx: f64,
+    dy: f64,
+    len_sq: f64,
+    box_cx: f64,
+    box_cy: f64,
+    box_w: f64,
+    box_h: f64,
+) -> f64 {
+    let n = xs.len()
+    let before = ts[index - 1]
+    let after = ts[index]
+    let lo = if index >= 3 { index - 3 } else { 0u64 }
+    let hi = if index + 3 < n { index + 3 } else { n }
+
+    let nearby = Vec.new<u64>()
+    for k in lo..hi {
+        if ts[k] >= before - 70.0 && ts[k] <= after + 70.0 &&
+           in_norm_box(xs[k], ys[k], width, height, box_cx, box_cy, box_w, box_h) {
+            nearby.push(k)
+        }
+    }
+
+    let crossings = Vec.new<f64>()
+    for a in 0..nearby.len() {
+        let li = nearby[a]
+        let from = box_progress(xs[li], ys[li], width, height, rel_cx, rel_cy, dx, dy, len_sq)
+        if !(from < target) {
+            continue
+        }
+        for b in 0..nearby.len() {
+            let ri = nearby[b]
+            let to = box_progress(xs[ri], ys[ri], width, height, rel_cx, rel_cy, dx, dy, len_sq)
+            let gap = ts[ri] - ts[li]
+            if !(to >= target && gap > 0.0 && gap <= 135.0) {
+                continue
+            }
+            crossings.push(ts[li] + gap * (target - from) / (to - from))
+        }
+    }
+
+    let estimate = if crossings.len() > 0 {
+        sort_f64_asc(mut crossings)
+        let m = crossings.len()
+        let lo_i = (m - 1) / 2
+        let hi_i = m / 2
+        (crossings[lo_i] + crossings[hi_i]) / 2.0
+    } else {
+        (before + after) / 2.0
+    }
+    std.f64.max(before, std.f64.min(after, estimate))
+}
+
+/// 双门控（出手框 -> 好球带框）过线插值测速，与 TypeScript checkpointFlight 完全等价。
+pub fn measure_checkpoint_flight(
+    xs: [f64],
+    ys: [f64],
+    ts: [f64],
+    rel_cx: f64,
+    rel_cy: f64,
+    rel_w: f64,
+    rel_h: f64,
+    sz_cx: f64,
+    sz_cy: f64,
+    sz_w: f64,
+    sz_h: f64,
+    width: f64,
+    height: f64,
+    distance: f64,
+) -> Option<CheckpointFlightResult> {
+    let n = xs.len()
+    if n < 2 || ys.len() != n || ts.len() != n {
+        return .None
+    }
+    if !(width > 0.0 && height > 0.0 && std.f64.is_finite(distance) && distance > 0.0) {
+        return .None
+    }
+    let dx = sz_cx - rel_cx
+    let dy = sz_cy - rel_cy
+    let len_sq = dx * dx + dy * dy
+    if !(len_sq >= 0.0025) {
+        return .None
+    }
+
+    let has_start = false
+    let start_before: f64 = 0.0
+    let start_after: f64 = 0.0
+    let release_ts: f64 = 0.0
+
+    for i in 1..n {
+        let gap = ts[i] - ts[i - 1]
+        if gap <= 0.0 || gap > 100.0 {
+            continue
+        }
+        let left = box_progress(xs[i - 1], ys[i - 1], width, height, rel_cx, rel_cy, dx, dy, len_sq)
+        let right = box_progress(xs[i], ys[i], width, height, rel_cx, rel_cy, dx, dy, len_sq)
+        if left < 0.0 && right >= 0.0 &&
+           in_norm_box(xs[i - 1], ys[i - 1], width, height, rel_cx, rel_cy, rel_w, rel_h) &&
+           in_norm_box(xs[i], ys[i], width, height, rel_cx, rel_cy, rel_w, rel_h) {
+            has_start = true
+            start_before = ts[i - 1]
+            start_after = ts[i]
+            release_ts = crossing_time(
+                xs, ys, ts, i, 0.0, width, height, rel_cx, rel_cy, dx, dy, len_sq,
+                rel_cx, rel_cy, rel_w, rel_h,
+            )
+        }
+        if !has_start || !(left < 1.0 && right >= 1.0) ||
+           !in_norm_box(xs[i - 1], ys[i - 1], width, height, sz_cx, sz_cy, sz_w, sz_h) ||
+           !in_norm_box(xs[i], ys[i], width, height, sz_cx, sz_cy, sz_w, sz_h) {
+            continue
+        }
+        let shortest = ts[i - 1] - start_after
+        let longest = ts[i] - start_before
+        if shortest < 120.0 || longest > 1600.0 {
+            continue
+        }
+        let arrival_ts = crossing_time(
+            xs, ys, ts, i, 1.0, width, height, rel_cx, rel_cy, dx, dy, len_sq,
+            sz_cx, sz_cy, sz_w, sz_h,
+        )
+        return .Some(CheckpointFlightResult {
+            average_kmh: distance * 3600.0 / (arrival_ts - release_ts),
+            min_kmh: distance * 3600.0 / longest,
+            max_kmh: distance * 3600.0 / shortest,
+            release_timestamp_ms: release_ts,
+            arrival_timestamp_ms: arrival_ts,
+        })
+    }
+    .None
+}

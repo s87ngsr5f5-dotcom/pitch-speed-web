@@ -1,0 +1,306 @@
+/// 三帧镜头静止度检测、透视接近验证与三帧差分亮/暗球连通块提取（高频像素内核）。
+namespace pitch_core.camera_motion
+
+/// 快速步进三帧镜头晃动/移镜拒绝。
+/// 严格模式：MAD>4 像素占比 <= 50% 且差分 >=14 像素占比 <= 14%；
+/// 轻度手持微晃兜底模式（relaxed = true）：放宽至 54% / 28%。
+pub fn is_camera_steady(
+    prev: [u8],
+    curr: [u8],
+    next: [u8],
+    proc_width: u32,
+    proc_height: u32,
+    relaxed: bool,
+) -> bool {
+    let w = proc_width.to_u64()
+    let h = proc_height.to_u64()
+    let needed = w * h
+    if w == 0 || h == 0 || prev.len() < needed || curr.len() < needed || next.len() < needed {
+        return false
+    }
+
+    let total: u64 = 0
+    let changed_prev: u64 = 0
+    let changed_next: u64 = 0
+    let high_diff_count: u64 = 0
+
+    let y: u64 = 0
+    while y < h {
+        let row = y * w
+        let x: u64 = 0
+        while x < w {
+            let idx = row + x
+            let c = curr[idx].to_i32()
+            let p = prev[idx].to_i32()
+            let n = next[idx].to_i32()
+            let dp = if c >= p { c - p } else { p - c }
+            let dn = if c >= n { c - n } else { n - c }
+            total += 1
+            if dp >= 14 { changed_prev += 1 }
+            if dn >= 14 { changed_next += 1 }
+            if dp > 4 { high_diff_count += 1 }
+            x += 4
+        }
+        y += 4
+    }
+    if total == 0 {
+        return false
+    }
+    let tf = total.to_f64()
+    let max_high_diff = if relaxed { 0.54 } else { 0.50 }
+    let max_changed = if relaxed { 0.28 } else { 0.14 }
+    if high_diff_count.to_f64() / tf > max_high_diff {
+        return false
+    }
+    if changed_prev.to_f64() / tf > max_changed || changed_next.to_f64() / tf > max_changed {
+        return false
+    }
+    true
+}
+
+/// 检验外圈边框（12% 宽/高）的静止像素比例，防片尾缓移镜抢占高运动窗口。
+pub fn is_border_steady(
+    prev: [u8],
+    curr: [u8],
+    width: u32,
+    height: u32,
+    max_border_changed_ratio: f64,
+) -> bool {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    let needed = w * h
+    if w < 16 || h < 16 || prev.len() < needed || curr.len() < needed {
+        return false
+    }
+    let bx = w * 12 / 100
+    let by = h * 12 / 100
+    let total: u64 = 0
+    let changed: u64 = 0
+    let y: u64 = 0
+    while y < h {
+        let row = y * w
+        let is_tb = y < by || y >= h - by
+        let x: u64 = 0
+        while x < w {
+            if is_tb || x < bx || x >= w - bx {
+                let idx = row + x
+                let c = curr[idx].to_i32()
+                let p = prev[idx].to_i32()
+                let d = if c >= p { c - p } else { p - c }
+                total += 1
+                if d >= 14 { changed += 1 }
+            }
+            x += 4
+        }
+        y += 4
+    }
+    if total == 0 {
+        return false
+    }
+    changed.to_f64() / total.to_f64() <= max_border_changed_ratio
+}
+
+priv fn median_of_slice(xs: [f64], start: u64, end: u64) -> f64 {
+    let v = Vec.with_capacity<f64>(end - start)
+    for i in start..end {
+        v.push(xs[i])
+    }
+    pitch_core.flight_physics.sort_f64_asc(mut v)
+    v[v.len() / 2]
+}
+
+priv fn segment_rate(xs: [f64], ys: [f64], ts: [f64], start: u64, end: u64) -> f64 {
+    let last = end - 1
+    let dist = std.f64.hypot(xs[last] - xs[start], ys[last] - ys[start])
+    let dt = std.f64.max(1.0, ts[last] - ts[start])
+    dist / dt
+}
+
+/// 接近机位（捕手后方视角）的透视放大或末段视速度加速校验。
+pub fn has_approaching_perspective(xs: [f64], ys: [f64], ts: [f64], sizes: [f64]) -> bool {
+    let n = xs.len()
+    if n < 6 || ys.len() != n || ts.len() != n || sizes.len() != n {
+        return false
+    }
+    let third = n / 3
+    if third < 2 {
+        return false
+    }
+    let early_med = median_of_slice(sizes, 0, third)
+    let mid_med = median_of_slice(sizes, third, n - third)
+    let late_med = median_of_slice(sizes, n - third, n)
+    let established = std.f64.max(early_med, mid_med)
+    if late_med >= established * 1.55 {
+        return true
+    }
+    let early_rate = segment_rate(xs, ys, ts, 0, third)
+    let late_rate = segment_rate(xs, ys, ts, n - third, n)
+    late_med >= established * 1.1 && late_rate >= 1.38 * early_rate
+}
+
+/// 候选运动球块（扁平结构，便于直接写入 Wasm/C 输出缓冲区）。
+@derive(Copy, Eq, Show)
+pub struct DiffBlob {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub area: f64
+    pub brightness: f64
+    pub polarity: f64
+}
+
+/// 三帧差分亮/暗球连通块扫描（含面积、长宽比、中心差分强度门控），返回提取的候选球块列表。
+pub fn extract_diff_blobs(
+    prev: [u8],
+    curr: [u8],
+    next: [u8],
+    proc_width: u32,
+    proc_height: u32,
+    scan_x0: u32,
+    scan_y0: u32,
+    scan_x1: u32,
+    scan_y1: u32,
+    max_dim: u32,
+    max_round_dim: u32,
+    max_streak_short_dim: u32,
+    max_area: u32,
+    relaxed: bool,
+) -> Vec<DiffBlob> {
+    let w = proc_width.to_u64()
+    let h = proc_height.to_u64()
+    let total = w * h
+    let out = Vec.new<DiffBlob>()
+    if w == 0 || h == 0 || prev.len() < total || curr.len() < total || next.len() < total {
+        return move out
+    }
+    let x0 = if scan_x0.to_u64() < w { scan_x0.to_u64() } else { w }
+    let x1 = if scan_x1.to_u64() <= w { scan_x1.to_u64() } else { w }
+    let y0 = if scan_y0.to_u64() < h { scan_y0.to_u64() } else { h }
+    let y1 = if scan_y1.to_u64() <= h { scan_y1.to_u64() } else { h }
+    if x0 >= x1 || y0 >= y1 {
+        return move out
+    }
+
+    let bright_min: i32 = if relaxed { 100 } else { 92 }
+    let bright_diff: i32 = if relaxed { 18 } else { 14 }
+    let dark_bg: i32 = if relaxed { 175 } else { 170 }
+    let dark_diff: i32 = if relaxed { -20 } else { -18 }
+
+    // mask 值：0 未标记，1 亮球，2 暗球
+    let mask = Vec.filled<u8>(total, 0u8)
+    let seeds = Vec.new<u64>()
+
+    for y in y0..y1 {
+        let row = y * w
+        for x in x0..x1 {
+            let idx = row + x
+            let c = curr[idx].to_i32()
+            let p = prev[idx].to_i32()
+            let n = next[idx].to_i32()
+            let d1 = c - p
+            let d2 = c - n
+            if c >= bright_min && d1 >= bright_diff && d2 >= bright_diff {
+                mask[idx] = 1u8
+                seeds.push(idx)
+            } else if p >= dark_bg && n >= dark_bg && d1 <= dark_diff && d2 <= dark_diff {
+                mask[idx] = 2u8
+                seeds.push(idx)
+            }
+        }
+    }
+
+    let queue = Vec.new<u64>()
+    for si in 0..seeds.len() {
+        let start = seeds[si]
+        let tag = mask[start]
+        if tag == 0u8 {
+            continue
+        }
+        mask[start] = 0u8
+        queue.clear()
+        queue.push(start)
+        let head: u64 = 0
+
+        let area: u64 = 0
+        let sum_x: f64 = 0.0
+        let sum_y: f64 = 0.0
+        let sum_b: f64 = 0.0
+        let sy = start / w
+        let sx = start - sy * w
+        let bx0 = sx
+        let bx1 = sx
+        let by0 = sy
+        let by1 = sy
+
+        while head < queue.len() {
+            let p = queue[head]
+            head += 1
+            let py = p / w
+            let px = p - py * w
+            area += 1
+            sum_x += px.to_f64()
+            sum_y += py.to_f64()
+            sum_b += curr[p].to_f64()
+            if px < bx0 { bx0 = px }
+            if px > bx1 { bx1 = px }
+            if py < by0 { by0 = py }
+            if py > by1 { by1 = py }
+
+            if px > x0 && mask[p - 1] == tag {
+                mask[p - 1] = 0u8
+                queue.push(p - 1)
+            }
+            if px + 1 < x1 && mask[p + 1] == tag {
+                mask[p + 1] = 0u8
+                queue.push(p + 1)
+            }
+            if py > y0 && mask[p - w] == tag {
+                mask[p - w] = 0u8
+                queue.push(p - w)
+            }
+            if py + 1 < y1 && mask[p + w] == tag {
+                mask[p + w] = 0u8
+                queue.push(p + w)
+            }
+        }
+
+        let bw = bx1 - bx0 + 1
+        let bh = by1 - by0 + 1
+        let short_px = if bw < bh { bw } else { bh }
+        let long_px = if bw > bh { bw } else { bh }
+        let aspect = long_px.to_f64() / std.f64.max(1.0, short_px.to_f64())
+        let short_limit = if aspect > 2.4 { max_streak_short_dim.to_u64() } else { max_round_dim.to_u64() }
+        if area < 2 || area > max_area.to_u64() || long_px > max_dim.to_u64() || short_px > short_limit || aspect > 5.5 {
+            continue
+        }
+
+        let cx = sum_x / area.to_f64()
+        let cy = sum_y / area.to_f64()
+        let polarity = if tag == 1u8 { 1.0 } else { -1.0 }
+
+        if area == 2 {
+            let rx = std.f64.clamp(std.f64.round(cx), 0.0, (w - 1).to_f64()).to_u64()
+            let ry = std.f64.clamp(std.f64.round(cy), 0.0, (h - 1).to_f64()).to_u64()
+            let cidx = ry * w + rx
+            let cd1 = curr[cidx].to_i32() - prev[cidx].to_i32()
+            let cd2 = curr[cidx].to_i32() - next[cidx].to_i32()
+            if tag == 1u8 {
+                if cd1 + cd2 < 34 { continue }
+            } else if cd1 + cd2 > -40 {
+                continue
+            }
+        }
+
+        out.push(DiffBlob {
+            x: cx,
+            y: cy,
+            w: bw.to_f64(),
+            h: bh.to_f64(),
+            area: area.to_f64(),
+            brightness: sum_b / area.to_f64(),
+            polarity,
+        })
+    }
+    move out
+}

@@ -1,5 +1,6 @@
 import { BallDetection } from '../types';
 import { equivalentBallDiameter } from './ballFilter';
+import { getBloodCore } from './bloodCoreBridge';
 import { isNearCatcherGlove, matchesDistantPitcherRelease, PitcherExclusionSnapshot, PoseKeypoints, PoseReleaseEvent } from './pitcherPoseGate';
 
 export interface MotionFrame {
@@ -30,6 +31,18 @@ interface TrackNode {
 function fitQuadraticResidual(nodes: TrackNode[]): { meanErr: number; maxErr: number; ayCurv: number } {
   const n = nodes.length;
   if (n < 4) return { meanErr: 999, maxErr: 999, ayCurv: 0 };
+  const blood = getBloodCore();
+  if (blood) {
+    const xs = new Float64Array(n);
+    const ys = new Float64Array(n);
+    const ts = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      xs[i] = nodes[i].blob.x;
+      ys[i] = nodes[i].blob.y;
+      ts[i] = nodes[i].timestampMs;
+    }
+    return blood.fitQuadraticResidual(xs, ys, ts);
+  }
   const t0 = nodes[0].timestampMs;
   const span = Math.max(1, nodes[n - 1].timestampMs - t0);
 
@@ -106,6 +119,10 @@ function isCameraSteady(
   procHeight: number,
   relaxedCameraMotion = false,
 ): boolean {
+  const blood = getBloodCore();
+  if (blood) {
+    return blood.isCameraSteady(prev, curr, next, procWidth, procHeight, relaxedCameraMotion);
+  }
   const stepX = 4;
   const stepY = 4;
   let total = 0;
@@ -139,6 +156,21 @@ export function hasApproachingPerspective(
   track: readonly { x: number; y: number; timestampMs: number; size: number }[],
 ): boolean {
   if (track.length < 6) return false;
+  const blood = getBloodCore();
+  if (blood) {
+    const n = track.length;
+    const xs = new Float64Array(n);
+    const ys = new Float64Array(n);
+    const ts = new Float64Array(n);
+    const sizes = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      xs[i] = track[i].x;
+      ys[i] = track[i].y;
+      ts[i] = track[i].timestampMs;
+      sizes[i] = track[i].size;
+    }
+    return blood.hasApproachingPerspective(xs, ys, ts, sizes);
+  }
   const third = Math.floor(track.length / 3);
   const early = track.slice(0, third);
   const middle = track.slice(third, -third);
@@ -454,34 +486,6 @@ function runTemporalBallisticPass(
       scanY1 = Math.min(maxY, Math.ceil(centerY + radius));
     }
 
-    brightMask.fill(0);
-    darkMask.fill(0);
-    let brightCount = 0;
-    let darkCount = 0;
-
-    const brightMin = relaxedCameraMotion ? 100 : 92;
-    const brightDiff = relaxedCameraMotion ? 18 : 14;
-    const darkBg = relaxedCameraMotion ? 175 : 170;
-    const darkDiff = relaxedCameraMotion ? -20 : -18;
-    for (let y = scanY0; y < scanY1; y++) {
-      const row = y * procWidth;
-      for (let x = scanX0; x < scanX1; x++) {
-        const idx = row + x;
-        const c = curr[idx];
-        const p = prev[idx];
-        const n = next[idx];
-        const d1 = c - p;
-        const d2 = c - n;
-        if (c >= brightMin && d1 >= brightDiff && d2 >= brightDiff) {
-          brightMask[idx] = 1;
-          changed[brightCount++] = idx;
-        } else if (p >= darkBg && n >= darkBg && d1 <= darkDiff && d2 <= darkDiff) {
-          darkMask[idx] = 1;
-          changed[totalPixels - ++darkCount] = idx;
-        }
-      }
-    }
-
     const excl = frames[i].exclusion;
     const bodyBox = excl?.bodyBox
       ? {
@@ -508,96 +512,156 @@ function runTemporalBallisticPass(
 
     const blobs: CandidateBlob[] = [];
     const blobsA2: CandidateBlob[] = [];
-    const extractFromMask = (mask: Uint8Array, polarity: 1 | -1) => {
-      const count = polarity === 1 ? brightCount : darkCount;
-      for (let index = 0; index < count; index++) {
-        const startIdx = changed[polarity === 1 ? index : totalPixels - 1 - index];
-        if (!mask[startIdx]) continue;
-        const y = Math.floor(startIdx / procWidth);
-        const x = startIdx - y * procWidth;
-        let head = 0;
-        let tail = 0;
-        queue[tail++] = startIdx;
-        mask[startIdx] = 0;
-
-        let area = 0;
-        let sumX = 0;
-        let sumY = 0;
-        let sumB = 0;
-        let bx0 = x, bx1 = x, by0 = y, by1 = y;
-
-        while (head < tail) {
-          const p = queue[head++];
-          const py = Math.floor(p / procWidth);
-          const px = p - py * procWidth;
-          area++;
-          sumX += px;
-          sumY += py;
-          sumB += curr[p];
-          if (px < bx0) bx0 = px;
-          if (px > bx1) bx1 = px;
-          if (py < by0) by0 = py;
-          if (py > by1) by1 = py;
-
-          if (px > scanX0 && mask[p - 1]) {
-            mask[p - 1] = 0;
-            queue[tail++] = p - 1;
-          }
-          if (px + 1 < scanX1 && mask[p + 1]) {
-            mask[p + 1] = 0;
-            queue[tail++] = p + 1;
-          }
-          if (py > scanY0 && mask[p - procWidth]) {
-            mask[p - procWidth] = 0;
-            queue[tail++] = p - procWidth;
-          }
-          if (py + 1 < scanY1 && mask[p + procWidth]) {
-            mask[p + procWidth] = 0;
-            queue[tail++] = p + procWidth;
-          }
-        }
-
-        const bw = bx1 - bx0 + 1;
-        const bh = by1 - by0 + 1;
-        const shortSidePx = Math.min(bw, bh);
-        const longSidePx = Math.max(bw, bh);
-        const aspect = longSidePx / Math.max(1, shortSidePx);
-        const shortLimit = aspect > 2.4 ? maxStreakShortDim : maxRoundDim;
-        if (area < 2 || area > maxArea || longSidePx > maxDim || shortSidePx > shortLimit || aspect > 5.5) continue;
-
-        const cx = sumX / area;
-        const cy = sumY / area;
-        if (area === 2) {
-          const ry = Math.min(procHeight - 1, Math.max(0, Math.round(cy)));
-          const rx = Math.min(procWidth - 1, Math.max(0, Math.round(cx)));
-          const cIdx = ry * procWidth + rx;
-          const cd1 = curr[cIdx] - prev[cIdx];
-          const cd2 = curr[cIdx] - next[cIdx];
-          if (polarity === 1) {
-            if (cd1 + cd2 < 34) continue;
-          } else if (cd1 + cd2 > -40) {
-            continue;
-          }
-        }
-
-        // Exclude pitcher's torso/pants/legs unless right next to throwing wrist
-        if (!approaching && bodyBox && cx >= bodyBox.x0 && cx <= bodyBox.x1 && cy >= bodyBox.y0 && cy <= bodyBox.y1) {
-          const nearWrist = wrist && Math.hypot(cx - wrist.x, cy - wrist.y) <= wrist.torso * 0.45;
+    const blood = getBloodCore();
+    if (blood) {
+      const rawBlobs = blood.extractDiffBlobs(
+        prev,
+        curr,
+        next,
+        procWidth,
+        procHeight,
+        scanX0,
+        scanY0,
+        scanX1,
+        scanY1,
+        maxDim,
+        maxRoundDim,
+        maxStreakShortDim,
+        maxArea,
+        relaxedCameraMotion,
+      );
+      for (let bi = 0; bi < rawBlobs.length; bi++) {
+        const tb = rawBlobs[bi];
+        if (!approaching && bodyBox && tb.x >= bodyBox.x0 && tb.x <= bodyBox.x1 && tb.y >= bodyBox.y0 && tb.y <= bodyBox.y1) {
+          const nearWrist = wrist && Math.hypot(tb.x - wrist.x, tb.y - wrist.y) <= wrist.torso * 0.45;
           if (!nearWrist) continue;
         }
-        // Exclude pitcher's non-throwing glove hand
-        if (!approaching && glove && glove.torso > 0 && Math.hypot(cx - glove.x, cy - glove.y) <= glove.torso * 0.28) {
+        if (!approaching && glove && glove.torso > 0 && Math.hypot(tb.x - glove.x, tb.y - glove.y) <= glove.torso * 0.28) {
           continue;
         }
-
-        const tb: CandidateBlob = { x: cx, y: cy, w: bw, h: bh, area, brightness: sumB / area, polarity };
-        if (area === 2) blobsA2.push(tb);
+        if (tb.area === 2) blobsA2.push(tb);
         else blobs.push(tb);
       }
-    };
+    } else {
+      brightMask.fill(0);
+      darkMask.fill(0);
+      let brightCount = 0;
+      let darkCount = 0;
 
-    if (brightCount) extractFromMask(brightMask, 1);
-    if (darkCount) extractFromMask(darkMask, -1);
+      const brightMin = relaxedCameraMotion ? 100 : 92;
+      const brightDiff = relaxedCameraMotion ? 18 : 14;
+      const darkBg = relaxedCameraMotion ? 175 : 170;
+      const darkDiff = relaxedCameraMotion ? -20 : -18;
+      for (let y = scanY0; y < scanY1; y++) {
+        const row = y * procWidth;
+        for (let x = scanX0; x < scanX1; x++) {
+          const idx = row + x;
+          const c = curr[idx];
+          const p = prev[idx];
+          const n = next[idx];
+          const d1 = c - p;
+          const d2 = c - n;
+          if (c >= brightMin && d1 >= brightDiff && d2 >= brightDiff) {
+            brightMask[idx] = 1;
+            changed[brightCount++] = idx;
+          } else if (p >= darkBg && n >= darkBg && d1 <= darkDiff && d2 <= darkDiff) {
+            darkMask[idx] = 1;
+            changed[totalPixels - ++darkCount] = idx;
+          }
+        }
+      }
+
+      const extractFromMask = (mask: Uint8Array, polarity: 1 | -1) => {
+        const count = polarity === 1 ? brightCount : darkCount;
+        for (let index = 0; index < count; index++) {
+          const startIdx = changed[polarity === 1 ? index : totalPixels - 1 - index];
+          if (!mask[startIdx]) continue;
+          const y = Math.floor(startIdx / procWidth);
+          const x = startIdx - y * procWidth;
+          let head = 0;
+          let tail = 0;
+          queue[tail++] = startIdx;
+          mask[startIdx] = 0;
+
+          let area = 0;
+          let sumX = 0;
+          let sumY = 0;
+          let sumB = 0;
+          let bx0 = x, bx1 = x, by0 = y, by1 = y;
+
+          while (head < tail) {
+            const p = queue[head++];
+            const py = Math.floor(p / procWidth);
+            const px = p - py * procWidth;
+            area++;
+            sumX += px;
+            sumY += py;
+            sumB += curr[p];
+            if (px < bx0) bx0 = px;
+            if (px > bx1) bx1 = px;
+            if (py < by0) by0 = py;
+            if (py > by1) by1 = py;
+
+            if (px > scanX0 && mask[p - 1]) {
+              mask[p - 1] = 0;
+              queue[tail++] = p - 1;
+            }
+            if (px + 1 < scanX1 && mask[p + 1]) {
+              mask[p + 1] = 0;
+              queue[tail++] = p + 1;
+            }
+            if (py > scanY0 && mask[p - procWidth]) {
+              mask[p - procWidth] = 0;
+              queue[tail++] = p - procWidth;
+            }
+            if (py + 1 < scanY1 && mask[p + procWidth]) {
+              mask[p + procWidth] = 0;
+              queue[tail++] = p + procWidth;
+            }
+          }
+
+          const bw = bx1 - bx0 + 1;
+          const bh = by1 - by0 + 1;
+          const shortSidePx = Math.min(bw, bh);
+          const longSidePx = Math.max(bw, bh);
+          const aspect = longSidePx / Math.max(1, shortSidePx);
+          const shortLimit = aspect > 2.4 ? maxStreakShortDim : maxRoundDim;
+          if (area < 2 || area > maxArea || longSidePx > maxDim || shortSidePx > shortLimit || aspect > 5.5) continue;
+
+          const cx = sumX / area;
+          const cy = sumY / area;
+          if (area === 2) {
+            const ry = Math.min(procHeight - 1, Math.max(0, Math.round(cy)));
+            const rx = Math.min(procWidth - 1, Math.max(0, Math.round(cx)));
+            const cIdx = ry * procWidth + rx;
+            const cd1 = curr[cIdx] - prev[cIdx];
+            const cd2 = curr[cIdx] - next[cIdx];
+            if (polarity === 1) {
+              if (cd1 + cd2 < 34) continue;
+            } else if (cd1 + cd2 > -40) {
+              continue;
+            }
+          }
+
+          // Exclude pitcher's torso/pants/legs unless right next to throwing wrist
+          if (!approaching && bodyBox && cx >= bodyBox.x0 && cx <= bodyBox.x1 && cy >= bodyBox.y0 && cy <= bodyBox.y1) {
+            const nearWrist = wrist && Math.hypot(cx - wrist.x, cy - wrist.y) <= wrist.torso * 0.45;
+            if (!nearWrist) continue;
+          }
+          // Exclude pitcher's non-throwing glove hand
+          if (!approaching && glove && glove.torso > 0 && Math.hypot(cx - glove.x, cy - glove.y) <= glove.torso * 0.28) {
+            continue;
+          }
+
+          const tb: CandidateBlob = { x: cx, y: cy, w: bw, h: bh, area, brightness: sumB / area, polarity };
+          if (area === 2) blobsA2.push(tb);
+          else blobs.push(tb);
+        }
+      };
+
+      if (brightCount) extractFromMask(brightMask, 1);
+      if (darkCount) extractFromMask(darkMask, -1);
+    }
 
     // Only include up to 12 brightest 2px distant-ball blobs in clean/low-clutter frames (<=25 larger blobs)
     if (blobs.length <= 85) {

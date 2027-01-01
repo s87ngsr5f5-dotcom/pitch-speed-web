@@ -1,4 +1,5 @@
 import { BallDetection, CalibrationConfig, Point2D, SpeedResult } from '../types';
+import { getBloodCore } from './bloodCoreBridge';
 import { HomographyCalculator } from './homography';
 import { KalmanFilter2D } from './kalmanFilter';
 
@@ -145,6 +146,42 @@ export class SpeedEstimator {
   private computeCurrentSpeed(): SpeedResult | null {
     const n = this.activeTrack.length;
     if (n < this.options.minSamples) return null;
+
+    const blood = getBloodCore();
+    if (blood) {
+      const xs = new Float64Array(n);
+      const ys = new Float64Array(n);
+      const ts = new Float64Array(n);
+      const confs = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        xs[i] = this.activeTrack[i].x;
+        ys[i] = this.activeTrack[i].y;
+        ts[i] = this.activeTrack[i].timestampMs;
+        confs[i] = this.activeTrack[i].confidence;
+      }
+      const res = blood.computeWorldSpeed(
+        xs,
+        ys,
+        ts,
+        confs,
+        this.options.minSamples,
+        this.options.gravityMps2,
+        this.options.airDragCompensation,
+        this.options.minPlausibleKmh,
+        this.options.maxPlausibleKmh,
+      );
+      if (!res) return null;
+      return {
+        speedKmh: res.speedKmh,
+        speedMph: res.speedMph,
+        flightTimeMs: Math.round(res.flightTimeMs),
+        confidenceScore: res.confidenceScore,
+        trajectoryWorld: this.activeTrack.map((s) => ({
+          x: Number(s.x.toFixed(3)),
+          y: Number(s.y.toFixed(3)),
+        })),
+      };
+    }
 
     const t0 = this.activeTrack[0].timestampMs;
     const flightTimeMs = this.activeTrack[n - 1].timestampMs - t0;

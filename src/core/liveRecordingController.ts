@@ -1,4 +1,5 @@
 import { BallDetection } from '../types';
+import { getBloodCore } from './bloodCoreBridge';
 
 export type LiveRecordingState = 'IDLE_READY' | 'RECORDING_TRACKING' | 'FINALIZING_CLIP';
 
@@ -62,6 +63,22 @@ export function validateYoloFastPathWithoutPose(
   videoHeight: number,
   hitGloveStop = false,
 ): { valid: boolean; reason?: 'insufficient_frames' | 'insufficient_span' | 'non_forward_motion' } {
+  const blood = getBloodCore();
+  if (blood) {
+    const n = track.length;
+    const xs = new Float64Array(n);
+    const ys = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      xs[i] = track[i].x;
+      ys[i] = track[i].y;
+    }
+    const code = blood.validateYoloFastPath(xs, ys, videoWidth, videoHeight, hitGloveStop);
+    if (code === 0) return { valid: true };
+    if (code === 1) return { valid: false, reason: 'insufficient_frames' };
+    if (code === 2) return { valid: false, reason: 'insufficient_span' };
+    return { valid: false, reason: 'non_forward_motion' };
+  }
+
   const minFrames = hitGloveStop ? 4 : 5;
   if (track.length < minFrames) {
     return { valid: false, reason: 'insufficient_frames' };
@@ -213,6 +230,16 @@ export class LiveRecordingController {
    */
   isDuplicatePitchWindow(catchMs: number, releaseMs: number): boolean {
     if (!this.lastPublishedPitch) return false;
+    const blood = getBloodCore();
+    if (blood) {
+      return blood.isDuplicatePitchWindow(
+        catchMs,
+        releaseMs,
+        this.lastPublishedPitch.catchMs,
+        this.lastPublishedPitch.releaseMs,
+        DUPLICATE_PITCH_WINDOW_MS,
+      );
+    }
     return (
       Math.abs(catchMs - this.lastPublishedPitch.catchMs) <= DUPLICATE_PITCH_WINDOW_MS ||
       Math.abs(releaseMs - this.lastPublishedPitch.releaseMs) <= DUPLICATE_PITCH_WINDOW_MS

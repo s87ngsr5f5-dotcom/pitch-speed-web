@@ -1,0 +1,264 @@
+/// 统一 C / WebAssembly ABI 导出层（零 unsafe、零 host imports）。
+/// 所有导出函数均以 `pc_` 为前缀，供 Web PWA（Wasm）与 Desktop Studio（Native DLL/SO）共用。
+namespace pitch_core.wasm_abi
+
+@export("pc_equivalent_ball_diameter")
+pub fn pc_equivalent_ball_diameter(width: f64, height: f64) -> f64 {
+    pitch_core.ball_filter.equivalent_ball_diameter(width, height)
+}
+
+@export("pc_spatial_cell_bin")
+pub fn pc_spatial_cell_bin(x: f64, y: f64, bin_size: f64) -> i32 {
+    pitch_core.ball_filter.spatial_cell_bin(x, y, bin_size)
+}
+
+@export("pc_is_flight_corridor_ball")
+pub fn pc_is_flight_corridor_ball(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    video_width: f64,
+    video_height: f64,
+    has_region: u32,
+    max_aspect: f64,
+) -> u32 {
+    if pitch_core.ball_filter.is_flight_corridor_ball(
+        x, y, width, height, video_width, video_height, has_region != 0u32, max_aspect,
+    ) { 1u32 } else { 0u32 }
+}
+
+/// 写入 out = [average_kmh, flight_seconds]，成功返回 1，无效返回 0。
+@export("pc_measure_video_flight")
+pub fn pc_measure_video_flight(
+    release_seconds: f64,
+    arrival_seconds: f64,
+    distance_meters: f64,
+    time_expansion: f64,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 2 {
+        return 0u32
+    }
+    let .Some(res) = pitch_core.flight_physics.measure_video_flight(
+        release_seconds, arrival_seconds, distance_meters, time_expansion,
+    ) else {
+        return 0u32
+    }
+    out[0] = res.average_kmh
+    out[1] = res.flight_seconds
+    1u32
+}
+
+/// 写入 out = [mean_err, max_err, ay_curv]，始终返回 1（或长度不足返回 0）。
+@export("pc_fit_quadratic_residual")
+pub fn pc_fit_quadratic_residual(xs: [f64], ys: [f64], ts: [f64], mut out: [f64]) -> u32 {
+    if out.len() < 3 {
+        return 0u32
+    }
+    let fit = pitch_core.flight_physics.fit_quadratic_residual(xs, ys, ts)
+    out[0] = fit.mean_err
+    out[1] = fit.max_err
+    out[2] = fit.ay_curv
+    1u32
+}
+
+/// 写入 out = [speed_kmh, speed_mph, flight_time_ms, confidence_score]，成功返回 1，无效返回 0。
+@export("pc_compute_world_speed")
+pub fn pc_compute_world_speed(
+    xs: [f64],
+    ys: [f64],
+    ts: [f64],
+    confs: [f64],
+    min_samples: u32,
+    gravity_mps2: f64,
+    air_drag_comp: f64,
+    min_kmh: f64,
+    max_kmh: f64,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 4 {
+        return 0u32
+    }
+    let .Some(res) = pitch_core.flight_physics.compute_world_speed(
+        xs, ys, ts, confs, min_samples.to_u64(), gravity_mps2, air_drag_comp, min_kmh, max_kmh,
+    ) else {
+        return 0u32
+    }
+    out[0] = res.speed_kmh
+    out[1] = res.speed_mph
+    out[2] = res.flight_time_ms
+    out[3] = res.confidence_score
+    1u32
+}
+
+/// 双门控测速：box_params = [rel_cx, rel_cy, rel_w, rel_h, sz_cx, sz_cy, sz_w, sz_h, width, height, distance]
+/// 写入 out = [average_kmh, min_kmh, max_kmh, release_timestamp_ms, arrival_timestamp_ms]，成功返回 1。
+@export("pc_measure_checkpoint_flight")
+pub fn pc_measure_checkpoint_flight(
+    xs: [f64],
+    ys: [f64],
+    ts: [f64],
+    box_params: [f64],
+    mut out: [f64],
+) -> u32 {
+    if box_params.len() < 11 || out.len() < 5 {
+        return 0u32
+    }
+    let .Some(res) = pitch_core.flight_physics.measure_checkpoint_flight(
+        xs, ys, ts,
+        box_params[0], box_params[1], box_params[2], box_params[3],
+        box_params[4], box_params[5], box_params[6], box_params[7],
+        box_params[8], box_params[9], box_params[10],
+    ) else {
+        return 0u32
+    }
+    out[0] = res.average_kmh
+    out[1] = res.min_kmh
+    out[2] = res.max_kmh
+    out[3] = res.release_timestamp_ms
+    out[4] = res.arrival_timestamp_ms
+    1u32
+}
+
+@export("pc_is_camera_steady")
+pub fn pc_is_camera_steady(
+    prev: [u8],
+    curr: [u8],
+    next: [u8],
+    proc_width: u32,
+    proc_height: u32,
+    relaxed: u32,
+) -> u32 {
+    if pitch_core.camera_motion.is_camera_steady(
+        prev, curr, next, proc_width, proc_height, relaxed != 0u32,
+    ) { 1u32 } else { 0u32 }
+}
+
+@export("pc_is_border_steady")
+pub fn pc_is_border_steady(
+    prev: [u8],
+    curr: [u8],
+    width: u32,
+    height: u32,
+    max_ratio: f64,
+) -> u32 {
+    if pitch_core.camera_motion.is_border_steady(prev, curr, width, height, max_ratio) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+@export("pc_has_approaching_perspective")
+pub fn pc_has_approaching_perspective(xs: [f64], ys: [f64], ts: [f64], sizes: [f64]) -> u32 {
+    if pitch_core.camera_motion.has_approaching_perspective(xs, ys, ts, sizes) {
+        1u32
+    } else {
+        0u32
+    }
+}
+
+/// 三帧差分候选球块提取：cfg = [proc_w, proc_h, x0, y0, x1, y1, max_dim, max_round_dim, max_streak_short, max_area, relaxed]
+/// 每个 blob 写入 7 个 f64 到 out: [x, y, w, h, area, brightness, polarity]，返回写入的 blob 数量。
+@export("pc_extract_diff_blobs")
+pub fn pc_extract_diff_blobs(
+    prev: [u8],
+    curr: [u8],
+    next: [u8],
+    cfg: [u32],
+    mut out: [f64],
+) -> u32 {
+    if cfg.len() < 11 {
+        return 0u32
+    }
+    let blobs = pitch_core.camera_motion.extract_diff_blobs(
+        prev, curr, next,
+        cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], cfg[5],
+        cfg[6], cfg[7], cfg[8], cfg[9], cfg[10] != 0u32,
+    )
+    let cap = out.len() / 7
+    let count = if blobs.len() < cap { blobs.len() } else { cap }
+    for i in 0..count {
+        let base = i * 7
+        let b = blobs[i]
+        out[base] = b.x
+        out[base + 1] = b.y
+        out[base + 2] = b.w
+        out[base + 3] = b.h
+        out[base + 4] = b.area
+        out[base + 5] = b.brightness
+        out[base + 6] = b.polarity
+    }
+    count.to_u32()
+}
+
+@export("pc_validate_yolo_fast_path")
+pub fn pc_validate_yolo_fast_path(
+    xs: [f64],
+    ys: [f64],
+    video_width: f64,
+    video_height: f64,
+    hit_glove_stop: u32,
+) -> u32 {
+    pitch_core.recording_logic.validate_yolo_fast_path(
+        xs, ys, video_width, video_height, hit_glove_stop != 0u32,
+    )
+}
+
+@export("pc_is_duplicate_pitch_window")
+pub fn pc_is_duplicate_pitch_window(
+    catch_ms: f64,
+    release_ms: f64,
+    last_catch_ms: f64,
+    last_release_ms: f64,
+    window_ms: f64,
+) -> u32 {
+    if pitch_core.recording_logic.is_duplicate_pitch_window(
+        catch_ms, release_ms, last_catch_ms, last_release_ms, window_ms,
+    ) { 1u32 } else { 0u32 }
+}
+
+/// 写入 out = [measured_fps, is_below_target(0/1)]，返回 1。
+@export("pc_evaluate_fps_telemetry")
+pub fn pc_evaluate_fps_telemetry(
+    intervals_ms: [f64],
+    total_recorded: u32,
+    target_fps: f64,
+    mut out: [f64],
+) -> u32 {
+    if out.len() < 2 {
+        return 0u32
+    }
+    let res = pitch_core.recording_logic.evaluate_fps_telemetry(intervals_ms, total_recorded, target_fps)
+    out[0] = res.measured_fps
+    out[1] = if res.is_below_target { 1.0 } else { 0.0 }
+    1u32
+}
+
+/// Keep-alive 锚点，确保 cdylib 导出全部 `pc_*` 符号且返回引擎版本魔数 `0x5043_0001`。
+@export("pc_root")
+pub fn pc_root(flag: u32) -> u32 {
+    if flag == 0x5043_0001u32 {
+        let z1: [f64; 1] = [0.0]
+        let z11: [f64; 11] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let out7: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let b1: [u8; 1] = [0u8]
+        let c11: [u32; 11] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        let _ = pc_equivalent_ball_diameter(8.0, 8.0)
+        let _ = pc_spatial_cell_bin(10.0, 10.0, 14.0)
+        let _ = pc_is_flight_corridor_ball(10.0, 10.0, 8.0, 8.0, 100.0, 100.0, 0u32, 4.5)
+        let _ = pc_measure_video_flight(0.0, 0.5, 18.44, 1.0, mut out7)
+        let _ = pc_fit_quadratic_residual(z1, z1, z1, mut out7)
+        let _ = pc_compute_world_speed(z1, z1, z1, z1, 4u32, 9.81, 1.0, 25.0, 200.0, mut out7)
+        let _ = pc_measure_checkpoint_flight(z1, z1, z1, z11, mut out7)
+        let _ = pc_is_camera_steady(b1, b1, b1, 1u32, 1u32, 0u32)
+        let _ = pc_is_border_steady(b1, b1, 1u32, 1u32, 0.1)
+        let _ = pc_has_approaching_perspective(z1, z1, z1, z1)
+        let _ = pc_extract_diff_blobs(b1, b1, b1, c11, mut out7)
+        let _ = pc_validate_yolo_fast_path(z1, z1, 100.0, 100.0, 0u32)
+        let _ = pc_is_duplicate_pitch_window(100.0, 50.0, 100.0, 50.0, 1050.0)
+        let _ = pc_evaluate_fps_telemetry(z1, 0u32, 60.0, mut out7)
+    }
+    0x5043_0001u32
+}

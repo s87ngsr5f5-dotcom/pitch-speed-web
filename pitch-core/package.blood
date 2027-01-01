@@ -1,0 +1,11 @@
+/// `pitch_core`: SmartScout 棒球测速核心算法引擎（Blood 编写）。
+/// 零宿主权限（caps: []），同时编译为 freestanding WebAssembly（供 Web PWA 调用）
+/// 与原生动态库/可执行测试（供 Desktop Studio 与 CI 验证）。
+Package {
+    name: "pitch_core"
+    version: "0.1.0"
+    src: "."
+    entry: "pitch_core.wasm_abi.pc_root"
+    caps: []
+    ffi: Ffi { symbols: ["pc_*"] }
+}

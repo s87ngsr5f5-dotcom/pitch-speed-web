@@ -1,0 +1,66 @@
+/// 球体等效直径、空间网格编码与飞行走廊高速模糊球过滤。
+namespace pitch_core.ball_filter
+
+/// 计算棒球的几何平均等效直径 sqrt(max(1, w) * max(1, h))。
+pub fn equivalent_ball_diameter(width: f64, height: f64) -> f64 {
+    let w = std.f64.max(1.0, width)
+    let h = std.f64.max(1.0, height)
+    std.f64.sqrt(w * h)
+}
+
+/// 将检测框中心映射为空间网格整数编码（与 TypeScript spatialCellBin 位运算一致）。
+pub fn spatial_cell_bin(x: f64, y: f64, bin_size: f64) -> i32 {
+    let bs = if bin_size > 0.0 { bin_size } else { 14.0 }
+    let bx = std.f64.floor(x / bs).to_i32()
+    let by = std.f64.floor(y / bs).to_i32()
+    (bx << 16) | (by & 0xffff)
+}
+
+/// 飞行走廊球体候选过滤（覆盖正常球与高速运动模糊拉长球）。
+pub fn is_flight_corridor_ball(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    video_width: f64,
+    video_height: f64,
+    has_region: bool,
+    max_aspect: f64,
+) -> bool {
+    if video_width <= 0.0 || video_height <= 0.0 {
+        return false
+    }
+    if !(width > 0.0 && height > 0.0) {
+        return false
+    }
+    if !(x >= 0.0 && x < video_width && y >= 0.0 && y < video_height) {
+        return false
+    }
+
+    let bw = std.f64.max(1.0, width)
+    let bh = std.f64.max(1.0, height)
+    let limit_aspect = if max_aspect > 0.0 { max_aspect } else { 4.5 }
+    let aspect = std.f64.max(bw / bh, bh / bw)
+
+    if aspect > limit_aspect {
+        return false
+    }
+    if width > video_width * 0.16 || height > video_height * 0.12 {
+        return false
+    }
+
+    if aspect > 2.4 {
+        let short_edge = std.f64.min(bw, bh)
+        let short_frame = std.f64.min(video_width, video_height)
+        let max_short_edge = std.f64.min(short_frame * 0.045, 32.0)
+        if short_edge > max_short_edge {
+            return false
+        }
+    }
+
+    if has_region {
+        return true
+    }
+    let ny = y / video_height
+    ny >= 0.08 && ny <= 0.78
+}

@@ -1,3 +1,5 @@
+import { getBloodCore } from './bloodCoreBridge';
+
 export interface FpsTelemetry {
   /** 请求的目标帧率，默认 60（或高速模式 120） */
   targetFps: number;
@@ -85,6 +87,16 @@ export class LiveFpsMonitor {
         targetFps: this.targetFps,
         measuredFps: 0,
         isBelowTarget: false,
+      };
+    }
+
+    const blood = getBloodCore();
+    if (blood) {
+      const ev = blood.evaluateFpsTelemetry(this.intervalsMs, this.totalIntervalsRecorded, this.targetFps);
+      return {
+        targetFps: this.targetFps,
+        measuredFps: ev.measuredFps,
+        isBelowTarget: ev.isBelowTarget,
       };
     }
 

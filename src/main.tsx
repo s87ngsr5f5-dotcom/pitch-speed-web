@@ -1,7 +1,11 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
+import { initBloodCore } from './core/bloodCoreBridge';
 import './index.css';
+
+// 启动阶段即预热 Blood Wasm 核心测速引擎（28.5 KB freestanding wasm）
+void initBloodCore();
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

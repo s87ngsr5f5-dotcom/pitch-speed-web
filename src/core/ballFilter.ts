@@ -1,4 +1,5 @@
 import { BallDetection } from '../types';
+import { getBloodCore } from './bloodCoreBridge';
 
 export interface BallFilterOptions {
   /** 允许的最大长宽比，默认 4.5 以覆盖高速运动模糊拖影 */
@@ -15,6 +16,8 @@ export interface BallFilterOptions {
  * 也能避免仅用短边 min(w, h) 导致近端拉长球被低估而误杀深度轨迹。
  */
 export function equivalentBallDiameter(width: number, height: number): number {
+  const blood = getBloodCore();
+  if (blood) return blood.equivalentBallDiameter(width, height);
   const w = Math.max(1, width);
   const h = Math.max(1, height);
   return Math.sqrt(w * h);
@@ -24,6 +27,8 @@ export function equivalentBallDiameter(width: number, height: number): number {
  * 将检测框中心映射为 14px（默认）空间网格整数编码，用于静态背景抑制。
  */
 export function spatialCellBin(det: Pick<BallDetection, 'x' | 'y'>, binSize = 14): number {
+  const blood = getBloodCore();
+  if (blood) return blood.spatialCellBin(det.x, det.y, binSize);
   return (Math.floor(det.x / binSize) << 16) | (Math.floor(det.y / binSize) & 0xffff);
 }
 
@@ -47,6 +52,20 @@ export function isFlightCorridorBall(
   if (options?.staticBins) {
     const bin = spatialCellBin(det, options.binSize ?? 14);
     if (options.staticBins.has(bin)) return false;
+  }
+
+  const blood = getBloodCore();
+  if (blood) {
+    return blood.isFlightCorridorBall(
+      det.x,
+      det.y,
+      det.width,
+      det.height,
+      videoWidth,
+      videoHeight,
+      hasRegion,
+      options?.maxAspect ?? 4.5,
+    );
   }
 
   const bw = Math.max(1, det.width);

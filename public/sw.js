@@ -1,6 +1,6 @@
-// 版本號：更新前端 UI 時改 APP_CACHE；重新訓練替換 .onnx 模型時改 AI_CACHE
-const APP_CACHE = 'smartscout-app-v35';
-const AI_CACHE = 'pitchspeed-ai-v6';
+// 版本號：更新前端 UI 時改 APP_CACHE；重新訓練替換 .onnx 模型或更新 Blood Wasm 核心時改 AI_CACHE
+const APP_CACHE = 'smartscout-app-v36';
+const AI_CACHE = 'pitchspeed-ai-v7';
 const VALID_CACHES = [APP_CACHE, AI_CACHE];
 
 // 透過當前 Service Worker 作用域動態解析子路徑（相容 GitHub Pages /<repo-name>/）
@@ -12,7 +12,7 @@ const OPTIONAL_ICON_FILES = [
   './icons/icon-192.png',
   './icons/icon-512.png',
 ];
-const PRECACHE_MODEL_FILES = ['./models/ball_yolo11n.onnx'];
+const PRECACHE_MODEL_FILES = ['./models/ball_yolo11n.onnx', './wasm/pitch_core.wasm'];
 
 /**
  * 單檔安全快取：忽略 404 或 HTTP 206，避免單一選用檔案缺失導致整個 SW 安裝失敗

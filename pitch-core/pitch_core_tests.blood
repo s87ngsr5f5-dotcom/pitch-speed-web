@@ -1,0 +1,146 @@
+/// SmartScout pitch_core 单元测试集（在 Blood VM 与原生/Wasm 目标上验证算法精确性）。
+namespace pitch_core.tests
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "equivalent_ball_diameter_and_corridor_filter" {
+    assert approx(pitch_core.ball_filter.equivalent_ball_diameter(8.0, 8.0), 8.0, 1e-9)
+    assert approx(pitch_core.ball_filter.equivalent_ball_diameter(16.0, 4.0), 8.0, 1e-9)
+    assert pitch_core.ball_filter.spatial_cell_bin(500.0, 250.0, 14.0) == ((35 << 16) | 17)
+
+    // 高速模糊长宽比 4.0 且短边紧凑 -> 通过
+    assert pitch_core.ball_filter.is_flight_corridor_ball(320.0, 360.0, 32.0, 8.0, 1280.0, 720.0, false, 4.5)
+    // 灯管长宽比 6.0 -> 拒绝
+    assert !pitch_core.ball_filter.is_flight_corridor_ball(400.0, 200.0, 90.0, 15.0, 1280.0, 720.0, false, 4.5)
+    // 横屏粗条短边 > 32 -> 拒绝
+    assert !pitch_core.ball_filter.is_flight_corridor_ball(640.0, 360.0, 180.0, 43.0, 1280.0, 720.0, false, 4.5)
+    // 越界与纵向走廊外 -> 无 ROI 拒绝，有 ROI 通过
+    assert !pitch_core.ball_filter.is_flight_corridor_ball(-1.0, 300.0, 10.0, 10.0, 1280.0, 720.0, true, 4.5)
+    assert !pitch_core.ball_filter.is_flight_corridor_ball(400.0, 30.0, 10.0, 10.0, 1280.0, 720.0, false, 4.5)
+    assert pitch_core.ball_filter.is_flight_corridor_ball(400.0, 30.0, 10.0, 10.0, 1280.0, 720.0, true, 4.5)
+}
+
+test "measure_video_flight_and_world_speed" {
+    let .Some(vf) = pitch_core.flight_physics.measure_video_flight(1.0, 1.5, 18.44, 1.0) else {
+        assert false
+        return
+    }
+    assert approx(vf.flight_seconds, 0.5, 1e-9)
+    assert approx(vf.average_kmh, 132.768, 1e-3)
+    assert pitch_core.flight_physics.measure_video_flight(1.0, 1.05, 18.44, 1.0).is_none()
+
+    // 模拟 144 km/h (40 m/s) 水平飞行 + 重力自由落体，验证重力补偿线性回归精准还原 144.0 km/h
+    let xs: [f64; 6] = [0.0f64, 2.0, 4.0, 6.0, 8.0, 10.0]
+    let g: f64 = 9.81
+    let ts: [f64; 6] = [0.0f64, 50.0, 100.0, 150.0, 200.0, 250.0]
+    let ys: [f64; 6] = [
+        2.0f64,
+        2.0 - 0.5 * g * 0.05 * 0.05,
+        2.0 - 0.5 * g * 0.10 * 0.10,
+        2.0 - 0.5 * g * 0.15 * 0.15,
+        2.0 - 0.5 * g * 0.20 * 0.20,
+        2.0 - 0.5 * g * 0.25 * 0.25,
+    ]
+    let confs: [f64; 6] = [0.9f64, 0.9, 0.9, 0.9, 0.9, 0.9]
+    let .Some(ws) = pitch_core.flight_physics.compute_world_speed(xs, ys, ts, confs, 4u64, g, 1.0, 25.0, 200.0) else {
+        assert false
+        return
+    }
+    assert approx(ws.speed_kmh, 144.0, 0.1)
+    assert approx(ws.flight_time_ms, 250.0, 1e-6)
+    assert ws.confidence_score > 0.85
+}
+
+test "quadratic_residual_exact_parabola" {
+    // 图像坐标 y = 30*u^2 - 10*u + 100，拟合残差应接近 0 且 ay_curv ≈ 30
+    let ts: [f64; 5] = [0.0f64, 100.0, 200.0, 300.0, 400.0]
+    let xs: [f64; 5] = [100.0f64, 125.0, 150.0, 175.0, 200.0]
+    let ys: [f64; 5] = [100.0f64, 99.375, 102.5, 109.375, 120.0]
+    let fit = pitch_core.flight_physics.fit_quadratic_residual(xs, ys, ts)
+    assert fit.mean_err < 1e-6
+    assert fit.max_err < 1e-6
+    assert approx(fit.ay_curv, 30.0, 1e-5)
+}
+
+test "camera_steady_and_diff_blob_extraction" {
+    let w: u32 = 64u32
+    let h: u32 = 64u32
+    let total = 4096u64
+    let prev = Vec.filled<u8>(total, 40u8)
+    let curr = Vec.filled<u8>(total, 40u8)
+    let next = Vec.filled<u8>(total, 40u8)
+
+    // 在 (30..33, 28..31) 放入一个 4x4 的亮白棒球
+    for y in 28..32u64 {
+        for x in 30..34u64 {
+            curr[y * 64 + x] = 220u8
+        }
+    }
+    assert pitch_core.camera_motion.is_camera_steady(prev.view_of(), curr.view_of(), next.view_of(), w, h, false)
+    assert pitch_core.camera_motion.is_border_steady(prev.view_of(), curr.view_of(), w, h, 0.10)
+
+    let blobs = pitch_core.camera_motion.extract_diff_blobs(
+        prev.view_of(), curr.view_of(), next.view_of(),
+        w, h, 0u32, 0u32, w, h, 48u32, 34u32, 18u32, 520u32, false,
+    )
+    assert blobs.len() == 1
+    assert approx(blobs[0].x, 31.5, 1e-6)
+    assert approx(blobs[0].y, 29.5, 1e-6)
+    assert approx(blobs[0].area, 16.0, 1e-6)
+    assert approx(blobs[0].polarity, 1.0, 1e-6)
+
+    // 模拟全画面大幅移镜 -> 静止度判定拒绝
+    let panned = Vec.filled<u8>(total, 95u8)
+    assert !pitch_core.camera_motion.is_camera_steady(prev.view_of(), panned.view_of(), next.view_of(), w, h, false)
+    assert !pitch_core.camera_motion.is_border_steady(prev.view_of(), panned.view_of(), w, h, 0.10)
+}
+
+test "recording_fast_path_and_fps_telemetry" {
+    let xs: [f64; 5] = [200.0f64, 218.0, 236.0, 254.0, 272.0]
+    let ys: [f64; 5] = [200.0f64, 212.0, 224.0, 236.0, 248.0]
+    assert pitch_core.recording_logic.validate_yolo_fast_path(xs, ys, 1280.0, 720.0, false) == 0u32
+
+    let jitter_x: [f64; 5] = [200.0f64, 170.0, 220.0, 190.0, 245.0]
+    let jitter_y: [f64; 5] = [200.0f64, 180.0, 215.0, 195.0, 230.0]
+    assert pitch_core.recording_logic.validate_yolo_fast_path(jitter_x, jitter_y, 1280.0, 720.0, false) == 3u32
+
+    assert pitch_core.recording_logic.is_duplicate_pitch_window(2650.0, 1980.0, 2400.0, 1950.0, 1050.0)
+    assert !pitch_core.recording_logic.is_duplicate_pitch_window(4200.0, 3750.0, 2400.0, 1950.0, 1050.0)
+
+    let fps60: [f64; 9] = [16.67f64, 16.67, 16.67, 16.67, 16.67, 16.67, 16.67, 16.67, 16.67]
+    let ev60 = pitch_core.recording_logic.evaluate_fps_telemetry(fps60, 9u32, 60.0)
+    assert approx(ev60.measured_fps, 60.0, 0.2)
+    assert !ev60.is_below_target
+
+    let fps30: [f64; 9] = [33.33f64, 33.33, 33.33, 33.33, 33.33, 33.33, 33.33, 33.33, 33.33]
+    let ev30 = pitch_core.recording_logic.evaluate_fps_telemetry(fps30, 9u32, 60.0)
+    assert approx(ev30.measured_fps, 30.0, 0.2)
+    assert ev30.is_below_target
+}
+
+test "checkpoint_flight_and_approaching_perspective_and_abi" {
+    let xs: [f64; 6] = [480.0f64, 480.0, 485.0, 490.0, 500.0, 500.0]
+    let ys: [f64; 6] = [240.0f64, 270.0, 350.0, 460.0, 570.0, 595.0]
+    let ts: [f64; 6] = [1000.0f64, 1030.0, 1130.0, 1230.0, 1470.0, 1500.0]
+    let .Some(cf) = pitch_core.flight_physics.measure_checkpoint_flight(
+        xs, ys, ts,
+        0.48, 0.26, 0.28, 0.34,
+        0.50, 0.58, 0.13, 0.21,
+        1000.0, 1000.0, 18.44,
+    ) else {
+        assert false
+        return
+    }
+    assert cf.average_kmh > 130.0 && cf.average_kmh < 160.0
+    assert cf.min_kmh <= cf.average_kmh && cf.average_kmh <= cf.max_kmh
+
+    let px: [f64; 6] = [100.0f64, 102.0, 105.0, 109.0, 116.0, 126.0]
+    let py: [f64; 6] = [200.0f64, 202.0, 205.0, 210.0, 218.0, 230.0]
+    let pt: [f64; 6] = [0.0f64, 33.0, 66.0, 99.0, 132.0, 165.0]
+    let ps: [f64; 6] = [4.0f64, 4.2, 4.6, 5.1, 7.2, 8.4]
+    assert pitch_core.camera_motion.has_approaching_perspective(px, py, pt, ps)
+
+    assert pitch_core.wasm_abi.pc_root(0u32) == 0x5043_0001u32
+}

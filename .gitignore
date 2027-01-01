@@ -23,6 +23,9 @@ Thumbs.db
 
 # Local studio outputs & iOS build artifacts (never commit user videos/IPAs)
 desktop-studio/output/
+desktop-studio/libpitch_core.so
+desktop-studio/pitch_core.dll
+desktop-studio/pitch_core.dylib
 ios-app/build/
 ios-app/*.xcodeproj/
 ios-app/SmartScoutPro/Models/*.mlpackage/

@@ -29,6 +29,11 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+try:
+    from blood_core_bridge import get_blood_core as _get_blood_core
+except Exception:  # pragma: no cover
+    _get_blood_core = lambda: None  # type: ignore[assignment]
+
 
 @dataclass
 class TemporalBlob:
@@ -95,6 +100,13 @@ def _fit_quadratic_residual(pts: Sequence[Tuple[float, float, float]]) -> Tuple[
     n = len(pts)
     if n < 4:
         return 999.0, 999.0, 0.0
+    blood = _get_blood_core()
+    if blood is not None:
+        return blood.fit_quadratic_residual(  # type: ignore[attr-defined]
+            [float(p[0]) for p in pts],
+            [float(p[1]) for p in pts],
+            [float(p[2]) for p in pts],
+        )
     t0 = pts[0][2]
     dt_span = max(1.0, pts[-1][2] - t0)
     u = np.array([(p[2] - t0) / dt_span for p in pts], dtype=np.float64)
@@ -135,6 +147,9 @@ def filter_dominant_releases(release_events: Optional[Sequence[Any]], fps: float
 
 def _equiv_diameter(w: float, h: float) -> float:
     """計算等效直徑 sqrt(w * h)，避免高速運動模糊單軸拉長干擾透視尺寸比例。"""
+    blood = _get_blood_core()
+    if blood is not None:
+        return blood.equivalent_ball_diameter(float(w), float(h))  # type: ignore[attr-defined]
     return math.sqrt(max(1.0, float(w) * float(h)))
 
 
@@ -142,6 +157,14 @@ def _has_approaching_perspective(track) -> bool:
     third = len(track) // 3
     if third < 2:
         return False
+    blood = _get_blood_core()
+    if blood is not None:
+        return blood.has_approaching_perspective(  # type: ignore[attr-defined]
+            [float(node.x) for _, _, node in track],
+            [float(node.y) for _, _, node in track],
+            [float(ts) for _, ts, _ in track],
+            [_equiv_diameter(node.w, node.h) for _, _, node in track],
+        )
     early, middle, late = track[:third], track[third:-third], track[-third:]
 
     def median_size(part):

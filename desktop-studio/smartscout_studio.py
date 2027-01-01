@@ -75,6 +75,14 @@ class FpsTelemetry:
 
 def equiv_diameter(w: float, h: float) -> float:
     """計算等效直徑 sqrt(w * h)，避免高速模糊長條誤導透視尺寸比較。"""
+    try:
+        from blood_core_bridge import get_blood_core
+
+        blood = get_blood_core()
+        if blood is not None:
+            return blood.equivalent_ball_diameter(float(w), float(h))  # type: ignore[attr-defined]
+    except Exception:
+        pass
     return math.sqrt(max(1.0, float(w) * float(h)))
 
 
@@ -132,6 +140,20 @@ def is_plausible_yolo_ball(
     in_pants: bool = False,
 ) -> bool:
     """YOLO 飛行走廊球體候選過濾（放寬高速模糊球長寬比至 4.5，同時限制短邊防燈管誤報）。"""
+    if in_pants:
+        return False
+    if (int(x // 14), int(y // 14)) in static_bins:
+        return False
+    try:
+        from blood_core_bridge import get_blood_core
+
+        blood = get_blood_core()
+        if blood is not None:
+            return blood.is_flight_corridor_ball(  # type: ignore[attr-defined]
+                float(x), float(y), float(bw), float(bh), float(w), float(h), False, 4.5
+            )
+    except Exception:
+        pass
     if not (0 <= x < w and h * 0.08 <= y <= h * 0.78):
         return False
     if not (0 < bw <= w * 0.16 and 0 < bh <= h * 0.12):
